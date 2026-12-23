@@ -129,7 +129,10 @@ actor OSCChannel: Channel {
         if connected && listening {
             return .healthy(detail: "OSC client connected, server listening")
         } else if connected {
-            return .healthy(detail: "OSC client connected (server not listening)")
+            return .unavailable(
+                "UDP port \(ServerConfig.oscReceivePort) is in use by another app (Logic can hold it itself). "
+                    + "No command depends on OSC."
+            )
         } else {
             return .unavailable("OSC client not connected")
         }

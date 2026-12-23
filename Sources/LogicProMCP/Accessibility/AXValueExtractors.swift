@@ -106,6 +106,7 @@ enum AXValueExtractors {
             ?? false
         let selected = isTrackSelected(header)
         let trackType = inferTrackType(from: header)
+        let level = headerLevel(header)
 
         return TrackState(
             id: index,
@@ -115,15 +116,53 @@ enum AXValueExtractors {
             isSoloed: soloed,
             isArmed: armed,
             isSelected: selected,
-            volume: 0.0,
-            pan: 0.0,
+            volume: level.db.map { max(-144, $0) },
+            pan: level.pan,
             isStack: isStackHeader(header),
             number: trackNumber(fromHeaderDescription: AXHelpers.getDescription(header))
         )
     }
 
-    /// Read transport bar elements and build a TransportState.
-    static func extractTransportState(from transport: AXUIElement) -> TransportState {
+    /// Fader and pan knob as shown in a track header.
+    static func headerLevel(_ header: AXUIElement) -> (position: Double?, range: ClosedRange<Double>?, db: Double?, pan: Double?) {
+        var position: Double?
+        var range: ClosedRange<Double>?
+        var db: Double?
+        var pan: Double?
+        for slider in AXHelpers.getChildren(header) where AXHelpers.getRole(slider) == kAXSliderRole {
+            let shown = AXSteppedSlider.valueDescription(slider)
+            if AXHelpers.getDescription(slider) == "Volume" {
+                position = AXSteppedSlider.rawValue(slider)
+                range = AXSteppedSlider.range(of: slider)
+                db = MixerScale.decibels(from: shown)
+            } else if shown?.hasSuffix("Pan") == true, let raw = AXSteppedSlider.rawValue(slider) {
+                pan = MixerScale.normalizedHeaderPan(position: raw)
+            }
+        }
+        return (position, range, db, pan)
+    }
+
+    /// Read a track's type from its channel strip. Track headers do not say what
+    /// kind of track they are, but strips differ in their controls: only instrument
+    /// strips have a MIDI effect slot, outputs have Bounce, the master has Dim, and
+    /// a recordable strip with a channel mode button is an audio track. Drummer
+    /// tracks use an ordinary instrument strip and are reported as such.
+    static func stripType(descriptions: Set<String>, headerIsRecordable: Bool) -> TrackType? {
+        if descriptions.contains("bounce") || descriptions.contains("dim") { return .master }
+        if descriptions.contains("MIDI plug-in") { return .softwareInstrument }
+        if descriptions.contains("channel mode"), headerIsRecordable || descriptions.contains("record") {
+            return .audio
+        }
+        return nil
+    }
+
+    static func isRecordable(_ header: AXUIElement) -> Bool {
+        AXHelpers.findChild(of: header, role: kAXCheckBoxRole, description: "Record Enable") != nil
+    }
+
+    /// Read transport bar elements and build a TransportState. Logic 13 splits the
+    /// controls over a "Control Bar" group and a toolbar, so all containers are read.
+    static func extractTransportState(from containers: [AXUIElement]) -> TransportState {
         var state = TransportState()
 
         var resolvedPlay = false
@@ -131,7 +170,7 @@ enum AXValueExtractors {
         var resolvedCycle = false
         var resolvedMetronome = false
 
-        let checkboxes = AXHelpers.findAllDescendants(of: transport, role: kAXCheckBoxRole, maxDepth: 4)
+        let checkboxes = containers.flatMap { AXHelpers.findAllDescendants(of: $0, role: kAXCheckBoxRole, maxDepth: 6) }
         for checkbox in checkboxes {
             let desc = AXHelpers.getDescription(checkbox) ?? AXHelpers.getTitle(checkbox) ?? ""
             let pressed = extractCheckboxState(checkbox) ?? extractButtonState(checkbox) ?? false
@@ -153,7 +192,7 @@ enum AXValueExtractors {
         }
 
         // Legacy fallback: resolve only controls absent from the Logic Pro 12 checkbox tree.
-        let buttons = AXHelpers.findAllDescendants(of: transport, role: kAXButtonRole, maxDepth: 4)
+        let buttons = containers.flatMap { AXHelpers.findAllDescendants(of: $0, role: kAXButtonRole, maxDepth: 6) }
         for button in buttons {
             let desc = AXHelpers.getDescription(button) ?? AXHelpers.getTitle(button) ?? ""
             let pressed = extractButtonState(button) ?? false
@@ -174,7 +213,7 @@ enum AXValueExtractors {
             }
         }
 
-        let sliders = AXHelpers.findAllDescendants(of: transport, role: kAXSliderRole, maxDepth: 4)
+        let sliders = containers.flatMap { AXHelpers.findAllDescendants(of: $0, role: kAXSliderRole, maxDepth: 6) }
         var resolvedTempo = false
         var resolvedPosition = false
         var bar: Int?
@@ -194,13 +233,18 @@ enum AXValueExtractors {
             default: break
             }
         }
-        if let bar, let beat, let division, let tick {
-            state.position = "\(bar).\(beat).\(division).\(tick)"
+        if let bar, let beat {
+            // The compact LCD shows bar and beat only.
+            state.position = [bar, beat, division, tick].prefix { $0 != nil }
+                .compactMap { $0.map(String.init) }.joined(separator: ".")
             resolvedPosition = true
         }
+        state.timeSignature = containers.lazy.compactMap {
+            AXHelpers.findDescendant(of: $0, role: kAXPopUpButtonRole, description: "Time Signature", maxDepth: 6)
+        }.first.flatMap(extractTextValue)
 
         // Legacy fallback: text-based tempo and position.
-        let texts = AXHelpers.findAllDescendants(of: transport, role: kAXStaticTextRole, maxDepth: 4)
+        let texts = containers.flatMap { AXHelpers.findAllDescendants(of: $0, role: kAXStaticTextRole, maxDepth: 6) }
         for text in texts {
             guard let value = extractTextValue(text) else { continue }
             let desc = AXHelpers.getDescription(text) ?? ""

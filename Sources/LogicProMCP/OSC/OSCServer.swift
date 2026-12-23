@@ -5,6 +5,8 @@ import Network
 actor OSCServer {
     private let port: NWEndpoint.Port
     private var listener: NWListener?
+    /// True only once the port is really bound; it can be taken by another app.
+    private(set) var isListening = false
 
     /// Stream of inbound OSC messages.
     let messages: AsyncStream<OSCMessage>
@@ -30,10 +32,12 @@ actor OSCServer {
             Self.receiveLoop(connection: connection, continuation: continuation)
         }
 
-        newListener.stateUpdateHandler = { state in
+        newListener.stateUpdateHandler = { [weak self, port] state in
+            let ready = state == .ready
+            Task { await self?.setListening(ready) }
             switch state {
             case .ready:
-                Log.info("OSCServer listening on port \(self.port)", subsystem: "osc")
+                Log.info("OSCServer listening on port \(port)", subsystem: "osc")
             case .failed(let error):
                 Log.error("OSCServer listener failed: \(error)", subsystem: "osc")
             case .cancelled:
@@ -51,11 +55,12 @@ actor OSCServer {
     func stop() {
         listener?.cancel()
         listener = nil
+        isListening = false
         continuation.finish()
         Log.info("OSCServer stopped", subsystem: "osc")
     }
 
-    var isListening: Bool { listener != nil }
+    private func setListening(_ ready: Bool) { isListening = ready && listener != nil }
 
     // MARK: - Private
 

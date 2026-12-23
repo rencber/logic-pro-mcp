@@ -17,22 +17,19 @@ enum MIDIFeedback {
     }
 
     /// Parse a CoreMIDI packet list and yield events into an AsyncStream continuation.
-    static func parse(packetList: MIDIPacketList, into continuation: AsyncStream<Event>.Continuation) {
-        var list = packetList
-        withUnsafePointer(to: &list.packet) { firstPacket in
-            var packet = firstPacket
-            for _ in 0..<list.numPackets {
-                let p = packet.pointee
-                let length = Int(p.length)
-                let bytes = withUnsafeBytes(of: p.data) { raw in
-                    Array(raw.prefix(length).bindMemory(to: UInt8.self))
-                }
-                for event in parseBytes(bytes) {
-                    continuation.yield(event)
-                }
-                packet = UnsafePointer(MIDIPacketNext(packet))
-            }
+    /// Takes the pointer, not a copy: a copied list holds only its first packet.
+    static func parse(packetList: UnsafePointer<MIDIPacketList>, into continuation: AsyncStream<Event>.Continuation) {
+        for packet in packetList.unsafeSequence() {
+            for event in parseBytes(bytes(of: packet)) { continuation.yield(event) }
         }
+    }
+
+    /// All bytes of a packet. `packet.pointee.data` alone stops at 256.
+    static func bytes(of packet: UnsafePointer<MIDIPacket>) -> [UInt8] {
+        let offset = MemoryLayout<MIDIPacket>.offset(of: \MIDIPacket.data) ?? 10
+        return [UInt8](UnsafeRawBufferPointer(
+            start: UnsafeRawPointer(packet) + offset, count: Int(packet.pointee.length)
+        ))
     }
 
     /// Parse raw MIDI bytes into one or more events.

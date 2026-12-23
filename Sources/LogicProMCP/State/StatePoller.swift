@@ -143,8 +143,9 @@ actor StatePoller {
     private func pollMixer(axChannel: AccessibilityChannel, cache: StateCache) async {
         let result = await axChannel.execute(operation: "mixer.get_state", params: [:])
         guard case .success(let json) = result else {
-            // Expected whenever the Mixer pane is hidden — AX can only read visible UI.
             Log.debug("Mixer poll failed: \(result.message)", subsystem: "poller")
+            // Do not keep serving strips from an earlier project or view.
+            await cache.updateChannelStrips([])
             return
         }
         guard let data = json.data(using: .utf8) else { return }
@@ -179,6 +180,7 @@ actor StatePoller {
             // snapshot instead of struct defaults.
             info.trackCount = trackCount
             info.tempo = transport.tempo
+            info.timeSignature = transport.timeSignature
             info.sampleRate = transport.sampleRate
             await cache.updateProject(info)
         } catch {

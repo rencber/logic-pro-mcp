@@ -44,16 +44,22 @@ struct TrackDispatcher {
             return CallTool.Result(content: [.text(result.message)], isError: !result.isSuccess)
 
         case "delete":
-            if let index = params["index"]?.intValue {
-                let result = await router.route(
-                    operation: "track.select",
-                    params: ["index": String(index)]
-                )
-                guard result.isSuccess else {
-                    return CallTool.Result(content: [.text(result.message)], isError: true)
+            let index: Int
+            if params["index"] != nil {
+                switch InputValidation.int(params, keys: ["index"], range: 0...999_999, label: "index") {
+                case .success(let parsed): index = parsed
+                case .failure(let message): return error(message)
                 }
+            } else {
+                let selected = await router.route(operation: "track.get_selected")
+                guard let track = try? JSONDecoder().decode(TrackState.self, from: Data(selected.message.utf8)) else {
+                    return error("Could not tell which track is selected, so nothing was deleted: \(selected.message)")
+                }
+                index = track.id
             }
-            let result = await router.route(operation: "track.delete")
+            let result = await router.route(operation: "track.delete", params: [
+                "index": String(index), "with_regions": params["with_regions"]?.boolValue == true ? "true" : "false",
+            ])
             return CallTool.Result(content: [.text(result.message)], isError: !result.isSuccess)
 
         case "duplicate":
@@ -130,6 +136,68 @@ struct TrackDispatcher {
             }
             return CallTool.Result(content: [.text(result.message)], isError: !result.isSuccess)
 
+        case "read_automation", "write_automation", "delete_automation":
+            let index: Int
+            switch InputValidation.int(params, keys: ["index", "track"], range: 0...999_999, label: "index") {
+            case .success(let parsed): index = parsed
+            case .failure(let message): return error(message)
+            }
+            var routed: [String: String] = [:]
+            if command == "write_automation" {
+                switch automationCurve(params) {
+                case .success(let parsed): routed = parsed
+                case .failure(let message): return error(message)
+                }
+                // The state is read in the background and is empty for the first seconds.
+                var transport = await cache.getTransport()
+                for _ in 0..<50 where transport.tempo == nil || transport.timeSignature == nil {
+                    try? await Task.sleep(for: .milliseconds(100))
+                    transport = await cache.getTransport()
+                }
+                let signature = transport.timeSignature ?? "unknown"
+                guard let tempo = transport.tempo, tempo > 0, signature.hasSuffix("/4"),
+                      let beats = signature.split(separator: "/").first.flatMap({ Int($0) }) else {
+                    return error("write_automation needs a known tempo and a time signature in quarters; Logic shows \(transport.tempo.map { "\($0)" } ?? "no tempo") and \(signature)")
+                }
+                routed["tempo"] = String(tempo)
+                routed["beats_per_bar"] = String(beats)
+            }
+            if command == "delete_automation" {
+                switch automationRange(params) {
+                case .success(let request):
+                    guard let json = try? JSONEncoder().encode(request) else { return error("Could not encode the request") }
+                    routed["request"] = String(decoding: json, as: UTF8.self)
+                case .failure(let message): return error(message)
+                }
+            }
+            let selected = await router.selectTrack(index)
+            guard selected.isSuccess else { return error(selected.message) }
+            if command == "write_automation", params["play"]?.boolValue != true {
+                return await drawAutomation(routed, router: router)
+            }
+            let operation = ["read_automation": "read_points", "write_automation": "write_points", "delete_automation": "delete_points"][command] ?? ""
+            let result = await router.route(operation: "automation.\(operation)", params: routed)
+            guard command == "write_automation", result.isSuccess else {
+                return CallTool.Result(content: [.text(result.message)], isError: !result.isSuccess)
+            }
+            let written = await router.route(operation: "automation.read_points")
+            return CallTool.Result(content: [.text(result.message + ".\nRead back from Logic, "
+                + (written.isSuccess ? automationSummary(written.message, name: routed["name"] ?? "") : "failed: " + written.message))], isError: false)
+
+        case "set_automation":
+            let index: Int
+            switch InputValidation.int(params, keys: ["index", "track"], range: 0...999_999, label: "index") {
+            case .success(let parsed): index = parsed
+            case .failure(let message): return CallTool.Result(content: [.text(message)], isError: true)
+            }
+            guard let mode = params["mode"]?.stringValue, ["read", "touch", "latch"].contains(mode) else {
+                return CallTool.Result(content: [.text("mode must be read, touch or latch")], isError: true)
+            }
+            let selected = await router.selectTrack(index)
+            guard selected.isSuccess else { return CallTool.Result(content: [.text(selected.message)], isError: true) }
+            let result = await router.route(operation: "automation.set_mode", params: ["mode": mode])
+            return CallTool.Result(content: [.text(result.message)], isError: !result.isSuccess)
+
         case "create_stack":
             let kind = params["kind"]?.stringValue ?? "folder"
             guard ["folder", "summing"].contains(kind) else {
@@ -185,10 +253,145 @@ struct TrackDispatcher {
 
         default:
             return CallTool.Result(
-                content: [.text("Unknown track command: \(command). Available: select, create_audio, create_instrument, create_drummer, delete, duplicate, rename, mute, solo, arm, set_color, create_stack, flatten_stack, stack_add, stack_remove")],
+                content: [.text("Unknown track command: \(command). Available: select, create_audio, create_instrument, create_drummer, delete, duplicate, rename, mute, solo, arm, set_color, set_automation, read_automation, write_automation, delete_automation, create_stack, flatten_stack, stack_add, stack_remove")],
                 isError: true
             )
         }
+    }
+
+    /// Puts one point after the other on the track while Logic is stopped, as if drawn by hand. Logic
+    /// connects them with lines.
+    private static func drawAutomation(_ routed: [String: String], router: ChannelRouter) async -> CallTool.Result {
+        guard let name = routed["name"], let beatsPerBar = routed["beats_per_bar"].flatMap(Int.init),
+              let points = routed["points"].flatMap({ try? JSONDecoder().decode([MackieChannel.AutomationPoint].self, from: Data($0.utf8)) }),
+              points.count <= 60 else { return error("Give at most 60 points, or play: true to record a longer curve") }
+        var places = points.compactMap { EventList.segments($0.position, fill: 1) }
+        guard places.count == points.count, let last = places.last else { return error("A position is not valid") }
+        // A jump is two points one tick apart.
+        for index in places.indices.dropLast().reversed() where places[index] == places[index + 1] {
+            places[index] = MackieChannel.shift(places[index], by: -1, beatsPerBar: beatsPerBar)
+        }
+        guard zip(places, places.dropFirst()).allSatisfy({ $0.lexicographicallyPrecedes($1) }), let first = places.first else {
+            return error("At most two points can share a position")
+        }
+        let channel = routed["parameter"] == nil ? 1 : (routed["slot"].flatMap(Int.init) ?? 0) + 2
+        let place = ["", "strip", "instrument"].indices.contains(channel) ? ["", "strip", "instrument"][channel] : "insert \(channel - 2)"
+        let old = await router.route(operation: "automation.read_points")
+        guard old.isSuccess else { return error("Could not read the track's automation, so nothing was changed: \(old.message)") }
+        let before = automationPositions(old.message, place: place, name: name)
+        let shown = await router.route(operation: "automation.show", params: ["on": "true"])
+        guard shown.isSuccess else { return error(shown.message) }
+
+        func write() async -> String? {
+            func run(_ operation: String, _ params: [String: String]) async -> String? {
+                let result = await router.route(operation: operation, params: params)
+                return result.isSuccess ? nil : result.message
+            }
+            func plan(_ points: [MackieChannel.DrawnPoint]) -> [String: String] {
+                var params = routed
+                params["plan"] = (try? JSONEncoder().encode(points)).map { String(decoding: $0, as: UTF8.self) }
+                return params
+            }
+            // What was there before and after the passage stays as it was.
+            var edges: [MackieChannel.DrawnPoint] = []
+            let start = EventList.dotted(first), end = EventList.dotted(last)
+            let ahead = EventList.dotted(MackieChannel.shift(first, by: -1, beatsPerBar: beatsPerBar))
+            let behind = EventList.dotted(MackieChannel.shift(last, by: 1, beatsPerBar: beatsPerBar))
+            if first != [1, 1, 1, 1], !before.contains(ahead) { edges.append(.init(position: ahead)) }
+            if before.contains(where: { !EventEditor.isOrdered($0, end) }), !before.contains(behind) { edges.append(.init(position: behind)) }
+            if !edges.isEmpty, let failure = await run("automation.draw", plan(edges)) { return failure }
+            // The new points come before the old ones go: if anything fails, nothing is lost, and
+            // Logic ignores the Volume fader right after points were deleted.
+            let drawn = zip(places, points).map { MackieChannel.DrawnPoint(position: EventList.dotted($0), value: $1.value) }
+            if let failure = await run("automation.draw", plan(drawn)) { return failure }
+            let keep = drawn.map(\.position)
+            if before.contains(where: { EventEditor.isOrdered(start, $0) && EventEditor.isOrdered($0, end) && !keep.contains($0) }) {
+                let range = EventEditor.AutomationRequest(channel: channel, parameter: name, from: start, to: end, keep: keep)
+                guard let json = try? JSONEncoder().encode(range) else { return "Could not encode the request" }
+                if let failure = await run("automation.delete_points", ["request": String(decoding: json, as: UTF8.self)]) { return failure }
+            }
+            return await run("automation.check", plan(drawn))
+        }
+        let failure = await write()
+        _ = await router.route(operation: "automation.set_mode", params: ["mode": "read"])
+        if shown.message == "false" { _ = await router.route(operation: "automation.show", params: ["on": "false"]) }
+        if let failure { return error("\(failure). Part of the automation may have been written; check it with read_automation") }
+        let read = await router.route(operation: "automation.read_points")
+        guard read.isSuccess else { return error("The points were set but could not be read back: \(read.message)") }
+        let there = automationPositions(read.message, place: place, name: name)
+        let missing = places.map(EventList.dotted).filter { !there.contains($0) }
+        guard missing.isEmpty else { return error("Logic did not take the points at \(missing.joined(separator: ", ")).\n" + automationSummary(read.message, name: name)) }
+        let inside = there.filter { EventEditor.isOrdered(EventList.dotted(first), $0) && EventEditor.isOrdered($0, EventList.dotted(last)) }
+        guard inside.count == places.count else {
+            return error("The passage has \(inside.count) points instead of \(places.count).\n" + automationSummary(read.message, name: name))
+        }
+        return CallTool.Result(content: [.text("Drew \(places.count) points without playing; the track is in Read mode now.\nRead back from Logic, "
+            + automationSummary(read.message, name: name))], isError: false)
+    }
+
+    /// Positions in read_automation's text of one parameter's points.
+    static func automationPositions(_ text: String, place: String, name: String) -> [String] {
+        text.split(separator: "\n").compactMap { line in
+            let fields = String(line).components(separatedBy: "  ")
+            guard fields.count >= 3, fields[1] == place,
+                  fields[2].lowercased().hasPrefix(name.lowercased() + " = ") else { return nil }
+            return fields[0]
+        }
+    }
+
+    /// The lines of read_automation about one parameter. A curve has many points, so the middle is left out.
+    static func automationSummary(_ text: String, name: String) -> String {
+        let lines = text.split(separator: "\n").filter { $0.localizedCaseInsensitiveContains("  \(name) = ") }
+        let shown = lines.count <= 40 ? lines : lines.prefix(20) + ["... \(lines.count - 40) more"] + lines.suffix(20)
+        return "\(lines.count) points for \(name):\n" + shown.joined(separator: "\n")
+    }
+
+    static func automationCurve(_ params: [String: Value]) -> Validation<[String: String]> {
+        guard let name = params["name"]?.stringValue ?? params["parameter"]?.stringValue, !name.isEmpty, name.count <= 100 else {
+            return .failure("name must be the parameter's name, as get_parameters lists it, or Volume or Pan")
+        }
+        var routed = ["name": name]
+        if let parameter = params["parameter"]?.intValue {
+            guard parameter >= 1, params["slot"] == nil || (1...9).contains(params["slot"]?.intValue ?? 0) else {
+                return .failure("parameter counts from 1 and slot is 1-9")
+            }
+            routed["parameter"] = String(parameter)
+            if let slot = params["slot"]?.intValue { routed["slot"] = String(slot) }
+        } else {
+            guard let strip = ["Volume", "Pan"].first(where: { $0.caseInsensitiveCompare(name) == .orderedSame }) else {
+                return .failure("Give parameter (its number) and name, as get_parameters lists them. Only Volume and Pan work by name alone")
+            }
+            routed["name"] = strip
+        }
+        var points: [MackieChannel.AutomationPoint] = []
+        for (index, item) in (params["points"]?.arrayValue ?? []).enumerated() {
+            let value = item.objectValue?["value"]
+            guard let position = MIDIDispatcher.position(item.objectValue?["position"]), EventList.segments(position, fill: 1) != nil,
+                  let number = value?.doubleValue ?? value?.intValue.map(Double.init), (0...1).contains(number) else {
+                return .failure("Point \(index + 1) needs position (\"17\" or \"17.1.1.1\") and value 0-1")
+            }
+            if let last = points.last, !EventEditor.isOrdered(last.position, position) { return .failure("The points must be in order") }
+            points.append(.init(position: position, value: number))
+        }
+        guard (2...500).contains(points.count), let json = try? JSONEncoder().encode(points) else { return .failure("Give 2-500 points") }
+        routed["points"] = String(decoding: json, as: UTF8.self)
+        return .success(routed)
+    }
+
+    static func automationRange(_ params: [String: Value]) -> Validation<EventEditor.AutomationRequest> {
+        guard let name = params["name"]?.stringValue, !name.isEmpty, name.count <= 100 else {
+            return .failure("name must be a parameter's name, as read_automation shows it")
+        }
+        let channel: Int
+        if params["on"]?.stringValue == "strip" { channel = 1 }
+        else if params["on"]?.stringValue == "instrument" { channel = 2 }
+        else if let slot = params["on"]?.intValue, (1...15).contains(slot) { channel = slot + 2 }
+        else { return .failure("on must be \"strip\", \"instrument\" or an insert's number, as read_automation shows it") }
+        guard let from = MIDIDispatcher.position(params["from"]), let to = MIDIDispatcher.position(params["to"]),
+              EventEditor.isOrdered(from, to) else {
+            return .failure("from and to must be like \"17\" or \"17.1.1.1\", in order")
+        }
+        return .success(.init(channel: channel, parameter: name, from: from, to: to))
     }
 
     /// Logic's track color palette: 4 rows of 24, numbered 1-96 left to right,

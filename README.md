@@ -89,14 +89,14 @@ Each command routes through the fastest available channel, with automatic fallba
 | Tool | Commands | Examples |
 |------|----------|----------|
 | `logic_organize` | Rename, color and stack the whole session | `logic_organize({params: {dry_run: true}})` |
-| `logic_tracks` | select, create_audio, rename, **set_color**, **create_stack**, **flatten_stack**, **stack_add**, **stack_remove**, mute, solo, arm... | `logic_tracks("set_color", {indices: [2], color: 5})` |
-| `logic_transport` | play, stop, record, set_tempo, goto_position... | `logic_transport("set_tempo", {tempo: 140})` |
-| `logic_mixer` | set_volume, set_pan, set_master_volume | `logic_mixer("set_volume", {track: 0, value: 0.8})` |
-| `logic_midi` | send_note, send_cc, send_chord, mmc_play... | `logic_midi("send_note", {note: 60, velocity: 100, channel: 1, duration_ms: 500})` |
-| `logic_edit` | undo, redo, cut, copy, paste, quantize, split... | `logic_edit("quantize", {value: "1/16"})` |
+| `logic_tracks` | select, create_audio, rename, **set_color**, **create_stack**, **flatten_stack**, **stack_add**, **stack_remove**, mute, solo, arm, read_automation, write_automation, delete_automation... | `logic_tracks("set_color", {indices: [2], color: 5})` |
+| `logic_transport` | play, stop, record, set_tempo, goto_position, launch_scene, launch_cell, stop_cells... | `logic_transport("set_tempo", {tempo: 140})` |
+| `logic_mixer` | set_volume, set_pan, set_master_volume, get_parameters, set_parameter, get_plugin, set_plugin, set_insert, set_send, set_output, get_levels, analyze_stems | `logic_mixer("set_volume", {track: 0, value: 0.8})` |
+| `logic_midi` | write_notes, list_regions, read_notes, edit_notes, send_note, send_cc, send_chord, mmc_play... | `logic_midi("send_note", {note: 60, velocity: 100, channel: 1, duration_ms: 500})` |
+| `logic_edit` | undo, redo, cut, copy, paste, quantize, split, set_loop_end, import_audio, export_region, warp, list_cells, add_cell... | `logic_edit("quantize", {value: "1/16"})` |
 | `logic_navigate` | toggle_view, zoom_to_fit, create_marker | `logic_navigate("toggle_view", {view: "mixer"})` |
 | `logic_project` | new, open, save, save_as, close, launch, quit | `logic_project("open", {path: "/path/to/song.logicx"})` |
-| `logic_system` | health, permissions, refresh_cache, help | `logic_system("help", {category: "transport"})` |
+| `logic_system` | health, permissions, request_permissions, refresh_cache, help | `logic_system("help", {category: "transport"})` |
 
 ### Resources (7 URIs — zero context cost)
 
@@ -228,9 +228,11 @@ Same 100+ operations. 90% less context.
 Logic Pro does not expose a programmatic API. This server works within macOS platform constraints:
 
 - UI element paths may change between Logic Pro versions
-- Some deep state (automation curves, region MIDI data) is not exposed via Accessibility
+- Notes and automation are read and changed through Logic's Event List, so those commands bring Logic to the front and take seconds, not milliseconds. Drawing a short automation passage takes about 35 to 50 seconds
+- warp moves hits onto the grid or stretches a region to whole bars. Single Flex markers can't be placed by hand
+- Live Loops cells can be listed, launched, added and deleted, but Logic does not tell which cell is playing. Recording into cells is not covered
 - AX element labels may be localized on non-English macOS
-- Plugin parameter control is limited to what's visible in the UI
+- Parameters are reached through a virtual Mackie Control ("LogicProMCP Mackie Control"), which Logic adds as a control surface
 - OSC channel requires manual Logic Pro Control Surface setup
 - Track color is write-only from Logic's side; see the notes under "What's supported"
 

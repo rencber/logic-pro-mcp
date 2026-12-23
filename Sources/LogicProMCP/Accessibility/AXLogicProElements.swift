@@ -11,10 +11,45 @@ enum AXLogicProElements {
         return AXHelpers.axApp(pid: pid)
     }
 
-    /// Get the main window element.
+    /// Logic turns its track commands off while one of its other windows, such as a plug-in's, is in front.
+    static func focusMainWindow() async -> Bool {
+        func isFocused() -> Bool {
+            guard let main = mainWindow(), let app = appRoot(),
+                  let focused: AXUIElement = AXHelpers.getAttribute(app, kAXFocusedWindowAttribute) else { return false }
+            return CFEqual(focused, main)
+        }
+        for _ in 0..<3 where !isFocused() {
+            guard let main = mainWindow() else { return false }
+            AXHelpers.performAction(main, kAXRaiseAction)
+            AXHelpers.setAttribute(main, kAXMainAttribute, kCFBooleanTrue)
+            for _ in 0..<10 where !isFocused() { try? await Task.sleep(for: .milliseconds(50)) }
+            // The menus follow the window a moment later.
+            try? await Task.sleep(for: .milliseconds(200))
+        }
+        return isFocused()
+    }
+
+    /// The project window. Logic also makes windows such as Control Surface Setup its main window;
+    /// those have no document, so the project's own window is used instead. A separate editor window,
+    /// such as an Event List, has the document too but no Tracks area.
     static func mainWindow() -> AXUIElement? {
         guard let app = appRoot() else { return nil }
-        return AXHelpers.getAttribute(app, kAXMainWindowAttribute)
+        func hasDocument(_ window: AXUIElement) -> Bool {
+            let document: String? = AXHelpers.getAttribute(window, kAXDocumentAttribute)
+            return document != nil
+        }
+        func hasTracks(_ window: AXUIElement) -> Bool {
+            AXHelpers.getChildren(window).contains {
+                AXHelpers.getRole($0) == kAXGroupRole && AXHelpers.getDescription($0) == "Tracks"
+            }
+        }
+        let main: AXUIElement? = AXHelpers.getAttribute(app, kAXMainWindowAttribute)
+        if let main, hasDocument(main), hasTracks(main) { return main }
+        let windows: [AXUIElement] = AXHelpers.getAttribute(app, kAXWindowsAttribute) ?? []
+        let projects = windows.filter(hasDocument)
+        if let project = projects.first(where: hasTracks) { return project }
+        if let main, hasDocument(main) { return main }
+        return projects.first ?? main
     }
 
     static func isMainWindow(_ window: AXUIElement) -> Bool {
@@ -23,10 +58,6 @@ enum AXLogicProElements {
     }
 
     // MARK: - Transport
-
-    static func getTransportBar() -> AXUIElement? {
-        transportContainers().first
-    }
 
     static func findTempoSlider(in window: AXUIElement) -> AXUIElement? {
         guard isMainWindow(window) else { return nil }
@@ -56,8 +87,7 @@ enum AXLogicProElements {
 
     /// Where transport controls can live. Logic 13's main window has both a
     /// "Control Bar" group and an AXToolbar, and Play / Stop / Record sit in the
-    /// toolbar, so searching only `getTransportBar()` (which prefers the group)
-    /// misses them.
+    /// toolbar, so searching only the group misses them.
     static func transportContainers(in window: AXUIElement? = mainWindow()) -> [AXUIElement] {
         guard let window else { return [] }
         var containers: [AXUIElement] = []
@@ -121,12 +151,16 @@ enum AXLogicProElements {
 
     // MARK: - Tracks
 
+    static func tracksPart(of window: AXUIElement) -> AXUIElement? {
+        AXHelpers.findChild(of: window, role: kAXGroupRole, description: "Tracks")
+    }
+
     /// Find the track header area containing individual track rows.
     static func getTrackHeaders(in window: AXUIElement? = mainWindow()) -> AXUIElement? {
         guard let window else { return nil }
-        if let area = AXHelpers.findDescendant(
-            of: window, role: kAXGroupRole, description: "Tracks header"
-        ) {
+        // Looking only in the Tracks part leaves out the Inspector and an open Browser, which are large.
+        if let tracks = tracksPart(of: window),
+           let area = AXHelpers.findDescendant(of: tracks, role: kAXGroupRole, description: "Tracks header") {
             return area
         }
         // Legacy fallbacks for older Logic Pro versions.
@@ -142,16 +176,28 @@ enum AXLogicProElements {
 
     /// Find a track header at a specific index (0-based).
     static func findTrackHeader(at index: Int) -> AXUIElement? {
-        guard let headers = getTrackHeaders() else { return nil }
-        let rows = AXHelpers.getChildren(headers)
+        let rows = allTrackHeaders()
         guard index >= 0 && index < rows.count else { return nil }
         return rows[index]
     }
 
     /// Enumerate all track header rows.
     static func allTrackHeaders() -> [AXUIElement] {
-        guard let headers = getTrackHeaders() else { return [] }
-        return AXHelpers.getChildren(headers)
+        getTrackHeaders().map(trackRows) ?? []
+    }
+
+    /// The track list's rows that are tracks. An open automation lane is a row of its own there,
+    /// with no description, and would shift the number of every track below it.
+    static func trackRows(of rail: AXUIElement) -> [AXUIElement] {
+        let rows = AXHelpers.getChildren(rail)
+        let described = rows.map { AXHelpers.getDescription($0)?.trimmingCharacters(in: .whitespaces) ?? "" }
+        return trackRowIndexes(descriptions: described).map { rows[$0] }
+    }
+
+    /// Older Logic versions may describe no row at all; then every row counts.
+    static func trackRowIndexes(descriptions: [String]) -> [Int] {
+        let described = descriptions.indices.filter { !descriptions[$0].isEmpty }
+        return described.isEmpty ? Array(descriptions.indices) : described
     }
 
     // MARK: - Mixer
@@ -177,6 +223,15 @@ enum AXLogicProElements {
             return area
         }
         return pane
+    }
+
+    /// The Inspector's channel strips: the selected track's, then usually its output's.
+    static func inspectorStrips(in window: AXUIElement? = mainWindow()) -> [AXUIElement] {
+        guard let window,
+              let inspector = AXHelpers.findChild(of: window, role: kAXGroupRole, description: "Inspector"),
+              let area = AXHelpers.findDescendant(of: inspector, role: "AXLayoutArea", description: "Mixer", maxDepth: 6)
+        else { return [] }
+        return AXHelpers.getChildren(area)
     }
 
     /// AXDescription values Logic Pro uses for the controls inside a channel

@@ -45,6 +45,20 @@ struct ProjectDispatcher {
             )
             return CallTool.Result(content: [.text(result.message)], isError: !result.isSuccess)
 
+        case "export_tracks":
+            let folder: String
+            switch InputValidation.string(params, keys: ["folder"], maxLength: 4096, label: "folder") {
+            case .success(let value): folder = (value as NSString).expandingTildeInPath
+            case .failure(let message): return CallTool.Result(content: [.text(message)], isError: true)
+            }
+            var isDirectory = ObjCBool(false)
+            guard folder.hasPrefix("/"), FileManager.default.fileExists(atPath: folder, isDirectory: &isDirectory),
+                  isDirectory.boolValue else {
+                return CallTool.Result(content: [.text("folder must be the full path of an existing, empty folder")], isError: true)
+            }
+            let result = await router.route(operation: "project.export_tracks", params: ["folder": folder])
+            return CallTool.Result(content: [.text(result.message)], isError: !result.isSuccess)
+
         case "close":
             let result = await router.route(operation: "project.close")
             return CallTool.Result(content: [.text(result.message)], isError: !result.isSuccess)
@@ -81,7 +95,7 @@ struct ProjectDispatcher {
 
         default:
             return CallTool.Result(
-                content: [.text("Unknown project command: \(command). Available: new, open, save, save_as, close, launch, quit")],
+                content: [.text("Unknown project command: \(command). Available: new, open, save, save_as, export_tracks, close, launch, quit")],
                 isError: true
             )
         }

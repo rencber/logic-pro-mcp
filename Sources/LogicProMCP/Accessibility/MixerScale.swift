@@ -39,6 +39,11 @@ enum MixerScale {
         position >= 0 ? min(1, position / panRight) : max(-1, -position / panLeft)
     }
 
+    /// The pan knob in a track header runs from 0 to 127 with 64 in the middle.
+    static func normalizedHeaderPan(position: Double) -> Double {
+        normalizedPan(position: position + panLeft)
+    }
+
     /// Parse Logic's fader description ("-1,1 dB", "−12.0 dB", "-∞ dB") into dB.
     static func decibels(from description: String?) -> Double? {
         guard var text = description?.trimmingCharacters(in: .whitespaces) else { return nil }

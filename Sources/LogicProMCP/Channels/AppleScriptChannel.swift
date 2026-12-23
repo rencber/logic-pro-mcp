@@ -57,7 +57,20 @@ actor AppleScriptChannel: Channel {
         guard ProcessUtils.isLogicProRunning else {
             return .unavailable("Logic Pro is not running")
         }
-        return .healthy(detail: "AppleScript ready")
+        switch PermissionChecker.checkAutomation() {
+        case .granted:
+            return .healthy(detail: "AppleScript ready")
+        case .denied:
+            return .unavailable("Automation permission denied. Allow it in System Settings > Privacy & Security > Automation")
+        case .notYetRequested:
+            return .healthy(detail: "macOS has not asked for the Automation permission yet; run logic_system request_permissions")
+        case .awaitingAnswer:
+            return .unavailable("macOS is asking for the Automation permission on the Mac's screen")
+        case .targetNotRunning:
+            return .unavailable("Logic Pro is not running")
+        case .unknown(let code):
+            return .healthy(detail: "Automation permission unknown (OSStatus \(code))")
+        }
     }
 
     // MARK: - Script execution

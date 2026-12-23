@@ -54,8 +54,7 @@ actor MIDIEngine {
         let sinkName = ServerConfig.virtualMIDISinkName as CFString
         let continuation = self.inboundContinuation
         status = MIDIDestinationCreateWithBlock(client, sinkName, &virtualDestination) { packetList, _ in
-            let packets = packetList.pointee
-            MIDIFeedback.parse(packetList: packets, into: continuation)
+            MIDIFeedback.parse(packetList: packetList, into: continuation)
         }
         guard status == noErr else {
             throw MIDIEngineError.destinationCreationFailed(status)
@@ -132,8 +131,7 @@ actor MIDIEngine {
 
         let continuation = self.inboundContinuation
         status = MIDIDestinationCreateWithBlock(client, destinationName, &destination) { packetList, _ in
-            let packets = packetList.pointee
-            MIDIFeedback.parse(packetList: packets, into: continuation)
+            MIDIFeedback.parse(packetList: packetList, into: continuation)
         }
         guard status == noErr else {
             MIDIEndpointDispose(source)

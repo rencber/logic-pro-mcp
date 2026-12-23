@@ -1,3 +1,4 @@
+import AVFoundation
 import ApplicationServices
 import CoreGraphics
 import Foundation
@@ -7,6 +8,11 @@ import Foundation
 /// (clicking mute/solo buttons, reading fader values, etc.)
 actor AccessibilityChannel: Channel {
     let id: ChannelID = .accessibility
+
+    /// Track types read from channel strips, by track name. Kept so types stay known
+    /// after the Mixer closes; dropped when the project or Logic itself changes.
+    private var knownTypes: [String: TrackType] = [:]
+    private var knownTypesProject = ""
 
     func start() async throws {
         // Verify AX trust. If not trusted, the process needs to be added to
@@ -53,6 +59,10 @@ actor AccessibilityChannel: Channel {
         // MARK: - Track reads
         case "track.get_tracks":
             return getTracks()
+        case "automation.show": return await showAutomation(params["on"] != "false")
+        case "track.delete":
+            guard let index = params["index"].flatMap(Int.init) else { return .error("Missing 'index'") }
+            return await deleteTrack(index, onlyIfEmpty: params["only_if_empty"] == "true", withRegions: params["with_regions"] == "true")
         case "track.get_selected":
             return getSelectedTrack()
 
@@ -86,11 +96,13 @@ actor AccessibilityChannel: Channel {
 
         // MARK: - Mixer mutations
         case "mixer.set_volume":
-            return setMixerValue(params: params, target: .volume)
+            return await withMixer { setMixerValue(params: params, target: .volume) }
         case "mixer.set_pan":
-            return setMixerValue(params: params, target: .pan)
+            return await withMixer { setMixerValue(params: params, target: .pan) }
         case "mixer.set_master_volume":
-            return setMasterVolume(params: params)
+            return await withMixer { setMasterVolume(params: params) }
+        case "mixer.get_plugin", "mixer.set_plugin":
+            return await usePlugin(params: params)
         case "mixer.set_send":
             return .error("Send adjustment not yet implemented via AX")
         case "mixer.set_input", "mixer.set_output":
@@ -113,8 +125,78 @@ actor AccessibilityChannel: Channel {
         // MARK: - Regions
         case "region.get_regions":
             return .error("Region reading not yet implemented via AX")
+        case "region.set_loop_end":
+            guard let name = params["name"], let end = params["end_bar"].flatMap(Int.init) else {
+                return .error("set_loop_end needs name and end_bar")
+            }
+            return await RegionLoop.setEnd(
+                name: name, endBar: end, endBeat: params["end_beat"].flatMap(Int.init) ?? 1,
+                startBar: params["start_bar"].flatMap(Int.init)
+            )
+        case "region.import_audio":
+            return await importAudio(params)
+        case "region.warp":
+            guard let request = params["request"].flatMap({ try? JSONDecoder().decode(FlexTime.Request.self, from: Data($0.utf8)) }) else {
+                return .error("Missing region")
+            }
+            do {
+                return .success(try await FlexTime.warp(request) { path in await self.pressInTracksArea(path) })
+            } catch { return .terminalError((error as? EventList.Failure)?.message ?? "\(error)") }
+        case "cells.list", "cells.launch", "cells.stop", "cells.delete", "cells.add", "cells.place":
+            do {
+                let scene = params["scene"].flatMap(Int.init), track = params["track"].flatMap(Int.init)
+                switch (operation, scene, track) {
+                case ("cells.list", _, _):
+                    try await LiveLoops.show()
+                    return .success(LiveLoops.list())
+                case ("cells.stop", _, _): return .success(try await LiveLoops.stop())
+                case ("cells.launch", let scene?, let track?): return .success(try await LiveLoops.launch(scene: scene, track: track))
+                case ("cells.launch", let scene?, nil): return .success(try await LiveLoops.launch(scene: scene))
+                case ("cells.delete", let scene?, let track?): return .success(try await LiveLoops.delete(scene: scene, track: track))
+                case ("cells.place", let scene?, _):
+                    guard let bar = params["bar"].flatMap(Int.init) else { return .error("Missing bar") }
+                    return .success(try await LiveLoops.place(scene: scene, bar: bar))
+                default:
+                    guard operation == "cells.add",
+                          let target = params["request"].flatMap({ try? JSONDecoder().decode(EventEditor.RegionTarget.self, from: Data($0.utf8)) }) else {
+                        return .error("Missing scene, track or region")
+                    }
+                    return .success(try await LiveLoops.add(target) { path in await self.pressInTracksArea(path) })
+                }
+            } catch { return .terminalError((error as? EventList.Failure)?.message ?? "\(error)") }
+        case "region.export":
+            guard let folder = params["folder"],
+                  let target = params["request"].flatMap({ try? JSONDecoder().decode(EventEditor.RegionTarget.self, from: Data($0.utf8)) }) else {
+                return .error("Missing region or folder")
+            }
+            return await exportAudio(folder: folder, region: target)
+        case "region.delete_one":
+            guard let target = params["request"].flatMap({ try? JSONDecoder().decode(EventEditor.RegionTarget.self, from: Data($0.utf8)) }) else {
+                return .error("Missing region")
+            }
+            return await deleteRegion(target, withAutomation: params["with_automation"] == "true")
+        case "region.select_one":
+            guard let target = params["request"].flatMap({ try? JSONDecoder().decode(EventEditor.RegionTarget.self, from: Data($0.utf8)) }) else {
+                return .error("Missing region")
+            }
+            do { return .success("Selected " + (try await EventEditor.selectOnly(target))) } catch {
+                return .terminalError((error as? EventList.Failure)?.message ?? "\(error)")
+            }
         case "region.select", "region.loop", "region.set_name", "region.move", "region.resize":
             return .error("Region operations not yet implemented via AX")
+
+        case "region.list", "region.read_notes", "region.edit_notes", "automation.read_points", "automation.delete_points":
+            return await editEvents(operation, request: Data((params["request"] ?? "{}").utf8))
+        case "region.cut", "region.paste":
+            guard let track = params["track"].flatMap(Int.init), let bar = params["bar"].flatMap(Int.init) else {
+                return .error("Missing track or bar")
+            }
+            return await operation == "region.cut" ? cutRegion(track: track, bar: bar, target: params["target"].flatMap(Int.init) ?? track)
+                : pasteRegion(track: track, bar: bar)
+        case "region.write_notes":
+            return await writeNotes(params)
+        case "project.export_tracks":
+            return await exportAudio(folder: params["folder"] ?? "")
 
         // MARK: - Plugins
         case "plugin.list", "plugin.insert", "plugin.bypass", "plugin.remove":
@@ -148,10 +230,11 @@ actor AccessibilityChannel: Channel {
     // MARK: - Transport
 
     private func getTransportState() -> ChannelResult {
-        guard let transport = AXLogicProElements.getTransportBar() else {
+        let containers = AXLogicProElements.transportContainers()
+        guard !containers.isEmpty else {
             return .error("Cannot locate transport bar")
         }
-        let state = AXValueExtractors.extractTransportState(from: transport)
+        let state = AXValueExtractors.extractTransportState(from: containers)
         return encodeResult(state)
     }
 
@@ -241,19 +324,58 @@ actor AccessibilityChannel: Channel {
         if headers.isEmpty {
             return .error("No track headers found — is a project open?")
         }
-        let tracks = headers.enumerated().map { index, header in
+        return encodeResult(trackStates(headers))
+    }
+
+    /// Every track's state, with its type filled in from its channel strip.
+    private func trackStates(_ headers: [AXUIElement]) -> [TrackState] {
+        var tracks = headers.enumerated().map { index, header in
             AXValueExtractors.extractTrackState(from: header, index: index)
         }
-        return encodeResult(tracks)
+        let title = AXLogicProElements.mainWindow().flatMap(AXHelpers.getTitle) ?? ""
+        let project = "\(ProcessUtils.logicProPID() ?? 0) \(title)"
+        if project != knownTypesProject {
+            knownTypes = [:]
+            knownTypesProject = project
+        }
+        let nameCounts = Dictionary(tracks.map { ($0.name, 1) }, uniquingKeysWith: +)
+        knownTypes = knownTypes.filter { nameCounts[$0.key] == 1 }
+
+        // The open Mixer shows every strip; the Inspector only the selected track's.
+        var strips: [Int: AXUIElement] = [:]
+        if let (_, mixerStrips) = Self.alignedMixerStrips(headers) {
+            for row in headers.indices { strips[row] = mixerStrips[row] }
+        } else if let (row, strip) = Self.inspectorStrip(for: tracks) {
+            strips[row] = strip
+        }
+        for row in tracks.indices where tracks[row].type == .unknown {
+            let name = tracks[row].name
+            if let strip = strips[row], let type = AXValueExtractors.stripType(
+                descriptions: Set(AXHelpers.getChildren(strip).compactMap(AXHelpers.getDescription)),
+                headerIsRecordable: AXValueExtractors.isRecordable(headers[row])
+            ) {
+                tracks[row].type = type
+                if nameCounts[name] == 1 { knownTypes[name] = type }
+            } else if let type = knownTypes[name] {
+                tracks[row].type = type
+            }
+        }
+        return tracks
+    }
+
+    /// The selected track's Inspector strip, only when both carry the same name.
+    private static func inspectorStrip(for tracks: [TrackState]) -> (Int, AXUIElement)? {
+        let selected = tracks.indices.filter { tracks[$0].isSelected }
+        guard selected.count == 1, let row = selected.first,
+              let strip = AXLogicProElements.inspectorStrips().first,
+              AXLogicProElements.stripName(strip) == tracks[row].name else { return nil }
+        return (row, strip)
     }
 
     private func getSelectedTrack() -> ChannelResult {
         let headers = AXLogicProElements.allTrackHeaders()
-        for (index, header) in headers.enumerated() {
-            if AXValueExtractors.isTrackSelected(header) {
-                let track = AXValueExtractors.extractTrackState(from: header, index: index)
-                return encodeResult(track)
-            }
+        if let track = trackStates(headers).first(where: \.isSelected) {
+            return encodeResult(track)
         }
         return .error("No track is currently selected")
     }
@@ -274,21 +396,24 @@ actor AccessibilityChannel: Channel {
     /// success, otherwise why Logic did not take it. Color and stack commands
     /// act on the selection, so they must never run on an unconfirmed one.
     private func selectTracks(_ indices: [Int]) async -> String? {
-        if let app = AXLogicProElements.appRoot() {
-            let windows: [AXUIElement] = AXHelpers.getAttribute(app, kAXWindowsAttribute) ?? []
-            if windows.contains(where: { AXHelpers.getAttribute($0, kAXModalAttribute) == true }) {
-                return "Logic is showing a dialog (for example \"Number of MIDI ports changed\" after this server starts). Close it in Logic, then try again."
-            }
+        // Logic puts up a progress window for a moment while it connects; only one that stays is a question.
+        for look in 0..<30 {
+            guard let text = FilePanel.dialogText() else { break }
+            guard look < 29 else { return "Logic is showing a dialog: \"\(text)\". Close it in Logic, then try again." }
+            try? await Task.sleep(for: .milliseconds(100))
         }
         guard let rail = AXLogicProElements.getTrackHeaders() else {
             return "Cannot locate the track list. Is a project open?"
         }
-        let headers = AXHelpers.getChildren(rail)
+        let headers = AXLogicProElements.trackRows(of: rail)
         if let missing = indices.first(where: { !headers.indices.contains($0) }) {
             return "Track at index \(missing) not found (\(headers.count) tracks)"
         }
         let wanted = Set(indices)
-        // Logic 13 ignores selection written to the track list but takes it from the Mixer.
+        // Logic 13 ignores selection written to the track list but takes it from the Mixer,
+        // so show the Mixer for as long as the selection takes when it is closed.
+        let openedMixer = await openMixerIfClosed()
+        defer { if openedMixer { Self.mixerSwitch().map { _ = AXHelpers.performAction($0, kAXPressAction) } } }
         if let (mixer, strips) = Self.alignedMixerStrips(headers) {
             AXHelpers.setAttribute(mixer, kAXSelectedChildrenAttribute, indices.map { strips[$0] } as CFArray)
             if await selectionSettles(headers, wanted) { return nil }
@@ -307,6 +432,32 @@ actor AccessibilityChannel: Channel {
         return "Logic did not accept the track selection \(indices), so nothing was changed. "
             + "Show the Mixer in the main window (press X in Logic) and try again, or select the "
             + "tracks in Logic yourself and repeat the call with use_selection: true."
+    }
+
+    /// The control bar's Mixer button, which is on while the Mixer is shown.
+    private static func mixerSwitch() -> AXUIElement? {
+        AXLogicProElements.mainWindow().flatMap {
+            AXHelpers.findDescendant(of: $0, role: kAXCheckBoxRole, description: "Mixer", maxDepth: 3)
+        }
+    }
+
+    /// True when this opened the Mixer, so the caller can close it again.
+    private func openMixerIfClosed() async -> Bool {
+        guard AXLogicProElements.getMixerArea() == nil, let button = Self.mixerSwitch(),
+              AXValueExtractors.extractCheckboxState(button) == false,
+              AXHelpers.performAction(button, kAXPressAction) else { return false }
+        for _ in 0..<40 {
+            if let mixer = AXLogicProElements.getMixerArea(), !AXHelpers.getChildren(mixer).isEmpty { break }
+            try? await Task.sleep(nanoseconds: 50_000_000)
+        }
+        return true
+    }
+
+    /// Run `body` with the Mixer shown, and close it again if it was closed.
+    private func withMixer(_ body: () -> ChannelResult) async -> ChannelResult {
+        let opened = await openMixerIfClosed()
+        defer { if opened { Self.mixerSwitch().map { _ = AXHelpers.performAction($0, kAXPressAction) } } }
+        return body()
     }
 
     /// The Mixer and its strips, only when the strips line up with the tracks
@@ -366,16 +517,258 @@ actor AccessibilityChannel: Channel {
         guard await ProcessUtils.ensureLogicFrontmost() else {
             return "Could not bring Logic Pro to the front; it disables \(label) in the background"
         }
+        guard await AXLogicProElements.focusMainWindow() else { return "Could not bring Logic's main window to the front" }
         guard let item = AXLogicProElements.menuItem(path: path) else {
             return "Cannot find the menu item \(label)"
         }
-        if let enabled: Bool = AXHelpers.getAttribute(item, kAXEnabledAttribute), !enabled {
+        // A menu follows a new selection or focus a moment later.
+        guard await FilePanel.wait(2, { AXHelpers.getAttribute(item, kAXEnabledAttribute) == false ? nil : true }) == true else {
             return "\(label) is disabled in Logic right now"
         }
         guard AXHelpers.performAction(item, kAXPressAction) else {
             return "Failed to press \(label)"
         }
         return nil
+    }
+
+    private static func trackNames() -> [String] {
+        AXLogicProElements.allTrackHeaders().enumerated().map { AXValueExtractors.extractTrackState(from: $1, index: $0).name }
+    }
+
+    /// Deletes exactly this track and checks that it, and nothing else, is gone.
+    private func deleteTrack(_ index: Int, onlyIfEmpty: Bool, withRegions: Bool) async -> ChannelResult {
+        if let failure = await selectTracks([index]) { return .terminalError(failure) }
+        if onlyIfEmpty {
+            do {
+                if try await EventEditor.hasRegion(on: index) { return .terminalError("Track \(index) is not empty, so it was not deleted") }
+            } catch { return .terminalError((error as? EventList.Failure)?.message ?? "\(error)") }
+            // Reading the regions must not have changed what is selected.
+            if let failure = await selectTracks([index]) { return .terminalError(failure) }
+        }
+        let before = Self.trackNames()
+        guard before.indices.contains(index) else { return .terminalError("Track \(index) not found") }
+        let expected = Array(before[..<index] + before[(index + 1)...])
+        if let failure = await pressMenu(["Track", "Delete Track"]) { return .terminalError(failure) }
+        func outcome() async -> Bool? {
+            await FilePanel.wait(4) { () -> Bool? in
+                if Self.trackNames() == expected { return true }
+                return FilePanel.dialogText() == nil ? nil : false
+            }
+        }
+        var done = await outcome()
+        // Logic can ask twice: about the regions, then about the automation.
+        for _ in 0..<2 {
+            guard done == false, let question = FilePanel.dialogText() else { break }
+            let answer: String
+            if question.contains("also deletes the regions") { answer = withRegions ? "Delete" : "Cancel" }
+            else if question.contains("erase the automation data") { answer = withRegions ? "Erase" : "Don’t Erase" }
+            else { break }
+            guard FilePanel.pressInDialog(answer),
+                  await FilePanel.wait(3, { FilePanel.dialogText() != question ? true : nil }) == true else { break }
+            if answer == "Cancel" {
+                return .terminalError("Track \(index), \"\(before[index])\", has regions on it, so it was not deleted. Pass with_regions: true to delete them as well")
+            }
+            done = await outcome()
+        }
+        if done == true { return .success("Deleted track \(index), \"\(before[index])\"") }
+        if let question = FilePanel.dialogText() {
+            return .terminalError("Logic is asking: \"\(question)\". Answer it in Logic; track \(index) is not deleted yet.")
+        }
+        return .terminalError("Logic did not delete track \(index) as expected. Its tracks are now: \(Self.trackNames().joined(separator: ", "))")
+    }
+
+    /// Edit menu commands act on the part of the window that has the focus.
+    private func pressInTracksArea(_ path: [String]) async -> String? {
+        guard let window = AXLogicProElements.mainWindow(),
+              let tracks = AXLogicProElements.tracksPart(of: window),
+              let area = AXHelpers.findDescendant(of: tracks, role: kAXGroupRole, description: "Tracks contents") else {
+            return "Cannot find the Tracks area"
+        }
+        guard await ProcessUtils.ensureLogicFrontmost(), await AXLogicProElements.focusMainWindow() else {
+            return "Could not bring Logic's main window to the front"
+        }
+        AXHelpers.setAttribute(area, kAXFocusedAttribute, kCFBooleanTrue)
+        try? await Task.sleep(for: .milliseconds(300))
+        return await pressMenu(path)
+    }
+
+    /// Deletes exactly one region and checks that every other one is still there.
+    private func deleteRegion(_ target: EventEditor.RegionTarget, withAutomation: Bool) async -> ChannelResult {
+        do {
+            let before = try await EventEditor.listRegions().split(separator: "\n").map(String.init)
+            let chosen = EventEditor.describe(try await EventEditor.pick(target).region)
+            guard let index = before.firstIndex(of: chosen) else { return .terminalError("Cannot find \(chosen) in the project") }
+            var expected = before
+            expected.remove(at: index)
+            if let failure = await pressInTracksArea(["Edit", "Delete"]) { return .terminalError(failure) }
+            var now = before
+            for _ in 0..<6 where now == before {
+                try await Task.sleep(for: .milliseconds(300))
+                if FilePanel.dialogText()?.contains("erase the automation data") == true {
+                    _ = FilePanel.pressInDialog(withAutomation ? "Erase" : "Don’t Erase")
+                    _ = await FilePanel.wait(3) { FilePanel.dialogText() == nil ? true : nil }
+                }
+                if let text = FilePanel.dialogText() { return .terminalError("Logic is asking: \"\(text)\". Answer it in Logic") }
+                now = try await EventEditor.listRegions().split(separator: "\n").map(String.init)
+            }
+            guard now == expected || (expected.isEmpty && now.count == 1) else {
+                return .terminalError(now == before ? "Logic did not delete \(chosen)" : "More than \(chosen) changed; use undo. The project has now:\n" + now.joined(separator: "\n"))
+            }
+            return .success("Deleted \(chosen)")
+        } catch { return .terminalError((error as? EventList.Failure)?.message ?? "\(error)") }
+    }
+
+    /// Shows or hides the automation in the Tracks area and says how it was before.
+    private func showAutomation(_ on: Bool) async -> ChannelResult {
+        guard let tracks = AXLogicProElements.mainWindow().flatMap(AXLogicProElements.tracksPart),
+              let button = AXHelpers.findAllDescendants(of: tracks, role: kAXCheckBoxRole, maxDepth: 6).first(where: {
+                  (AXHelpers.getAttribute($0, kAXHelpAttribute) ?? "").contains("Show/Hide Automation")
+              }) else { return .terminalError("Cannot find the button that shows automation") }
+        func isOn() -> Bool { AXHelpers.getAttribute(button, kAXValueAttribute) == 1 }
+        let before = isOn()
+        if before != on {
+            AXHelpers.performAction(button, kAXPressAction)
+            for _ in 0..<40 where isOn() != on { try? await Task.sleep(for: .milliseconds(50)) }
+            guard isOn() == on else {
+                return .terminalError("Logic did not \(on ? "show" : "hide") automation")
+            }
+        }
+        return .success(before ? "true" : "false")
+    }
+
+    private func cutRegion(track: Int, bar: Int, target: Int) async -> ChannelResult {
+        do {
+            try await EventEditor.prepareMove(from: track, bar: bar, to: target)
+            if let failure = await pressInTracksArea(["Edit", "Cut"]) { return .terminalError(failure) }
+            for _ in 0..<10 {
+                try? await Task.sleep(for: .milliseconds(200))
+                if try await !EventEditor.hasRegion(on: track, bar: bar) { return .success("Cut") }
+            }
+            return .terminalError("Logic did not cut the region")
+        } catch { return .terminalError((error as? EventList.Failure)?.message ?? "\(error)") }
+    }
+
+    private func pasteRegion(track: Int, bar: Int) async -> ChannelResult {
+        if let failure = await pressInTracksArea(["Edit", "Paste"]) { return .terminalError(failure) }
+        do {
+            for _ in 0..<10 {
+                try? await Task.sleep(for: .milliseconds(200))
+                if try await EventEditor.hasRegion(on: track, bar: bar) { return .success("Pasted") }
+            }
+            return .terminalError("Logic did not paste the region")
+        } catch { return .terminalError((error as? EventList.Failure)?.message ?? "\(error)") }
+    }
+
+    private func editEvents(_ operation: String, request: Data) async -> ChannelResult {
+        func decoded<T: Decodable>(_ type: T.Type) throws -> T {
+            do { return try JSONDecoder().decode(type, from: request) } catch { throw EventList.Failure(message: "Invalid request") }
+        }
+        do {
+            let report: String = switch operation {
+            case "region.list": try await EventEditor.listRegions()
+            case "region.read_notes": try await EventEditor.readNotes(decoded(EventEditor.RegionTarget.self))
+            case "region.edit_notes": try await EventEditor.editNotes(decoded(EventEditor.NoteRequest.self))
+            case "automation.read_points": try await EventEditor.readAutomation()
+            default: try await EventEditor.deleteAutomation(decoded(EventEditor.AutomationRequest.self))
+            }
+            return .success(report)
+        } catch let failure as EventList.Failure {
+            return .terminalError(failure.message)
+        } catch {
+            return .terminalError("\(error)")
+        }
+    }
+
+    /// Writes notes into a new region on a new track, by importing a MIDI file at the playhead.
+    private func writeNotes(_ params: [String: String]) async -> ChannelResult {
+        guard let json = params["sequence"],
+              let sequence = try? JSONDecoder().decode(NoteSequence.self, from: Data(json.utf8)) else {
+            return .error("Missing or invalid 'sequence'")
+        }
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("logic-pro-mcp-\(UUID().uuidString).mid")
+        do { try sequence.midiFile().write(to: file) } catch { return .error("Could not write a MIDI file: \(error)") }
+        defer { try? FileManager.default.removeItem(at: file) }
+        let before = AXLogicProElements.allTrackHeaders().count
+        guard before > 0 else { return .error("Cannot see the project's tracks. Is a project open?") }
+        if let failure = await pressMenu(["File", "Import", "MIDI File…"]) { return .error(failure) }
+        if let failure = await FilePanel.choose(file.path) { return .error(failure) }
+        // Logic may offer to take the file's tempo. The project keeps its own.
+        let added = await FilePanel.wait(10) { () -> Int? in
+            _ = FilePanel.pressInDialog("No")
+            let now = AXLogicProElements.allTrackHeaders().count
+            return now > before ? now : nil
+        }
+        guard let added else {
+            return .terminalError("Logic took the notes but no new track appeared, so check the project before trying again")
+        }
+        return .success("{\"track\":\(added - 1),\"notes\":\(sequence.notes.count),\"controls\":\(sequence.controls.count)}")
+    }
+
+    /// Puts an audio file on the selected track at the playhead and says which region that made.
+    private func importAudio(_ params: [String: String]) async -> ChannelResult {
+        guard let path = params["path"], let track = params["track"].flatMap(Int.init), let bar = params["bar"].flatMap(Int.init) else {
+            return .error("Missing path, track or bar")
+        }
+        do {
+            guard try await !EventEditor.hasRegion(on: track, bar: bar) else { return .error("Track \(track) already has a region at bar \(bar)") }
+            let tracks = AXLogicProElements.allTrackHeaders().count
+            if let failure = await pressMenu(["File", "Import", "Audio File…"]) { return .error(failure) }
+            if let failure = await FilePanel.choose(path) { return .error(failure) }
+            for _ in 0..<20 {
+                try await Task.sleep(for: .milliseconds(500))
+                if let text = FilePanel.dialogText() { return .terminalError("Logic asks something about the file: \(text)") }
+                if try await EventEditor.hasRegion(on: track, bar: bar) {
+                    let now = AXLogicProElements.allTrackHeaders().count
+                    guard let region = try await EventEditor.find(on: track, at: "\(bar)") else { continue }
+                    // Depending on the project's settings, Logic plays a file with another sample rate too fast or too slow.
+                    if let tempo = params["tempo"].flatMap(Double.init), let perBar = params["beats_per_bar"].flatMap(Int.init),
+                       let file = try? AVAudioFile(forReading: URL(fileURLWithPath: path)),
+                       let parts = EventList.segments(region.length, fill: 0) {
+                        let shown = (Double(parts[0] * perBar + parts[1]) + (Double(parts[2]) + Double(parts[3]) / 240) / 4) * 60 / tempo
+                        let real = Double(file.length) / file.fileFormat.sampleRate
+                        let rate = file.fileFormat.sampleRate
+                        // Any other difference is Logic fitting a loop to the project's tempo.
+                        if shown > 0, let project = [44100, 48000, 88200, 96000, 176400, 192000].first(where: {
+                            $0 != rate && abs(rate * real / shown / $0 - 1) < 0.01
+                        }) {
+                            return .terminalError("Imported as \"\(region.name)\", but it plays at the wrong speed: the file has \(Int(rate)) Hz and the "
+                                + "project \(Int(project)) Hz. Delete the region, convert the file (afconvert -f WAVE -d LEI24@\(Int(project)) in.wav out.wav) and import that")
+                        }
+                    }
+                    return .success("Imported as \"\(region.name)\" to track \(track) at bar \(bar)" + (now == tracks ? "" : "; Logic also added \(now - tracks) tracks"))
+                }
+            }
+            return .terminalError("Logic took the file, but no region appeared on track \(track) at bar \(bar)")
+        } catch { return .terminalError((error as? EventList.Failure)?.message ?? "\(error)") }
+    }
+
+    /// Exports every track as an audio file with the settings last used in Logic's export panel.
+    private func exportAudio(folder: String, region: EventEditor.RegionTarget? = nil) async -> ChannelResult {
+        func files() -> [String: Int] {
+            let names = (try? FileManager.default.contentsOfDirectory(atPath: folder)) ?? []
+            return Dictionary(uniqueKeysWithValues: names.filter { !$0.hasPrefix(".") }.map { name in
+                let attributes = try? FileManager.default.attributesOfItem(atPath: folder + "/" + name)
+                return (name, (attributes?[.size] as? Int) ?? 0)
+            })
+        }
+        guard files().isEmpty else { return .error("The folder is not empty, so nothing was exported: \(folder)") }
+        let tracks = AXLogicProElements.allTrackHeaders().count
+        if let region {
+            do { _ = try await EventEditor.pick(region) } catch { return .terminalError((error as? EventList.Failure)?.message ?? "\(error)") }
+            if let failure = await pressInTracksArea(["File", "Export", "Regions as Audio Files…"]) { return .error(failure) }
+        } else if let failure = await pressMenu(["File", "Export", "All Tracks as Audio Files…"]) { return .error(failure) }
+        if let failure = await FilePanel.choose(folder) { return .error(failure) }
+        // Logic shows no end; the export is over when the files stop growing.
+        var last: [String: Int] = [:], still = 0
+        for _ in 0..<600 where still < 6 {
+            do { try await Task.sleep(for: .milliseconds(500)) } catch { return .terminalError("Cancelled while Logic was exporting") }
+            let now = files()
+            still = !now.isEmpty && now == last && now.values.allSatisfy { $0 > 0 } ? still + 1 : 0
+            last = now
+        }
+        guard !last.isEmpty else { return .terminalError("Logic wrote no files into \(folder)") }
+        let state = still < 6 ? "Still being written after 5 minutes" : "Exported"
+        return .success("\(state): \(last.count) files from \(region == nil ? "\(tracks) tracks" : "one region") in \(folder)\n" + last.keys.sorted().joined(separator: "\n"))
     }
 
     /// Wait for a control in a dialog, sheet or palette Logic just opened.
@@ -775,13 +1168,49 @@ actor AccessibilityChannel: Channel {
 
     private func getMixerState() -> ChannelResult {
         guard let mixer = AXLogicProElements.getMixerArea() else {
-            return .error("Cannot locate mixer — is it visible?")
+            return getHeaderStrips()
         }
         let strips = AXHelpers.getChildren(mixer)
-        let channelStrips = strips.enumerated().map { index, strip in
+        let names = strips.map(AXLogicProElements.stripName)
+        var channelStrips = strips.enumerated().map { index, strip in
             Self.channelStripState(for: strip, index: index)
         }
+        // The Inspector shows plug-in names where the Mixer only has placeholders.
+        for strip in AXLogicProElements.inspectorStrips() {
+            let rows = names.indices.filter { names[$0] != nil && names[$0] == AXLogicProElements.stripName(strip) }
+            guard rows.count == 1, let row = rows.first, channelStrips[row].plugins == nil else { continue }
+            let detail = Self.channelStripState(for: strip, index: row)
+            channelStrips[row].plugins = detail.plugins
+            channelStrips[row].eqEnabled = detail.eqEnabled
+        }
         return encodeResult(channelStrips)
+    }
+
+    /// With the Mixer closed, level and pan still show in the track headers, and the
+    /// Inspector has the selected track's whole strip.
+    private func getHeaderStrips() -> ChannelResult {
+        let headers = AXLogicProElements.allTrackHeaders()
+        guard !headers.isEmpty else { return .error("No mixer or track headers found — is a project open?") }
+        let tracks = headers.enumerated().map { AXValueExtractors.extractTrackState(from: $1, index: $0) }
+        let inspector = Self.inspectorStrip(for: tracks)
+        return encodeResult(headers.enumerated().map { row, header in
+            if let (selected, strip) = inspector, selected == row {
+                var state = Self.channelStripState(for: strip, index: row)
+                state.source = "inspector"
+                return state
+            }
+            let level = AXValueExtractors.headerLevel(header)
+            return ChannelStripState(
+                trackIndex: row,
+                name: tracks[row].name,
+                volume: level.position.map {
+                    MixerScale.normalizedFader(position: $0, range: level.range ?? 0...233)
+                },
+                volumeDb: level.db.map(MixerScale.formatDecibels),
+                pan: level.pan,
+                source: "track_header"
+            )
+        })
     }
 
     private func getChannelStrip(params: [String: String]) -> ChannelResult {
@@ -813,16 +1242,34 @@ actor AccessibilityChannel: Channel {
         // Report in the units logic_mixer writes: volume 0-1 of the fader's travel
         // (plus Logic's dB readout), pan -1 (left) to 1 (right).
         let faderRange = fader.flatMap(AXSteppedSlider.range) ?? 0...233
+        let children = AXHelpers.getChildren(strip)
+        // Logic lists plug-in slots bottom to top; each inserted one is a group with a bypass box.
+        let plugins = children.reversed().compactMap { slot -> (String, Bool)? in
+            guard AXHelpers.getRole(slot) == kAXGroupRole,
+                  let bypass = AXHelpers.findChild(of: slot, role: kAXCheckBoxRole, description: "bypass"),
+                  let name = AXHelpers.getDescription(slot) else { return nil }
+            return (name, AXValueExtractors.extractCheckboxState(bypass) ?? false)
+        }
+        // Logic 13's Mixer describes inserted plug-ins by slot kind only, and then also
+        // reports them bypassed and the EQ off whatever their real state. Report
+        // nothing rather than those placeholders.
+        let readable = !plugins.contains { ["audio plug-in", "MIDI plug-in", "input"].contains($0.0) }
+        let output = children.first {
+            AXHelpers.getRole($0) == kAXButtonRole
+                && (AXHelpers.getAttribute($0, kAXHelpAttribute) ?? "").hasPrefix("Output slot")
+        }
         return ChannelStripState(
             trackIndex: index,
             name: AXHelpers.getDescription(strip),
             volume: fader.flatMap(AXSteppedSlider.rawValue).map {
                 MixerScale.normalizedFader(position: $0, range: faderRange)
-            } ?? 0.0,
+            },
             volumeDb: fader.flatMap { MixerScale.decibels(from: AXSteppedSlider.valueDescription($0)) }
                 .map(MixerScale.formatDecibels),
-            pan: panKnob.flatMap(AXSteppedSlider.rawValue).map { MixerScale.normalizedPan(position: $0) } ?? 0.0,
-            eqEnabled: eqButton.flatMap { AXHelpers.getAttribute($0, kAXValueAttribute) } == "on"
+            pan: panKnob.flatMap(AXSteppedSlider.rawValue).map { MixerScale.normalizedPan(position: $0) },
+            output: output.flatMap(AXHelpers.getDescription),
+            eqEnabled: !readable ? nil : eqButton.flatMap { AXHelpers.getAttribute($0, kAXValueAttribute) }.map { (value: String) in value == "on" },
+            plugins: !readable ? nil : plugins.enumerated().map { PluginSlotState(index: $0, name: $1.0, isBypassed: $1.1) }
         )
     }
 
@@ -838,7 +1285,7 @@ actor AccessibilityChannel: Channel {
         guard let rail = AXLogicProElements.getTrackHeaders(in: window) else {
             return .error("Cannot locate Logic's track list")
         }
-        let headers = AXHelpers.getChildren(rail)
+        let headers = AXLogicProElements.trackRows(of: rail)
         guard let binding = MixerStripTarget.track(
             index: index, trackNames: headers.map(AXValueExtractors.extractTrackName),
             stripNames: AXHelpers.getChildren(mixer).map(AXLogicProElements.stripName)
@@ -852,7 +1299,7 @@ actor AccessibilityChannel: Channel {
             : AXLogicProElements.StripControl.pan
         let find = { () -> AXUIElement? in
             guard AXLogicProElements.isMainWindow(window) else { return nil }
-            let rows = AXHelpers.getChildren(rail)
+            let rows = AXLogicProElements.trackRows(of: rail)
             guard rows.indices.contains(index), CFEqual(header, rows[index]),
                   AXValueExtractors.extractTrackName(from: header) == binding.name,
                   let strip = binding.resolve(in: AXHelpers.getChildren(mixer), name: AXLogicProElements.stripName)
@@ -876,6 +1323,163 @@ actor AccessibilityChannel: Channel {
                 "\(Int($0)) (\(String(format: "%.2f", MixerScale.normalizedPan(position: $0))))"
             })
         }
+    }
+
+    /// Read a plug-in's controls, after setting any given in `settings` (a JSON object).
+    private func usePlugin(params: [String: String]) async -> ChannelResult {
+        guard let index = params["track"].flatMap(Int.init), let plugin = params["plugin"] else {
+            return .error("track and plugin are required")
+        }
+        var settings: [(name: String, value: PluginWindow.Setting)] = []
+        if let json = params["settings"] {
+            guard let object = try? JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any],
+                  !object.isEmpty else { return .error("settings must be an object of parameter names and values") }
+            for (name, value) in object.sorted(by: { $0.key < $1.key }) {
+                guard let setting = PluginWindow.Setting.parse(value) else {
+                    return .error("\(name) must be a number, \"on\" or \"off\". Nothing was changed.")
+                }
+                settings.append((name, setting))
+            }
+        }
+        guard let header = AXLogicProElements.findTrackHeader(at: index) else {
+            return .error("Track at index \(index) not found")
+        }
+        let track = AXValueExtractors.extractTrackName(from: header)
+        if !AXValueExtractors.isRowSelected(header), let failure = await selectTracks([index]) {
+            return .error(failure)
+        }
+        // The Inspector follows the selection a moment later.
+        var strip: AXUIElement?
+        for _ in 0..<20 {
+            strip = AXLogicProElements.inspectorStrips().first
+            if strip.flatMap(AXLogicProElements.stripName) == track { break }
+            strip = nil
+            try? await Task.sleep(nanoseconds: 50_000_000)
+        }
+        guard let strip else {
+            return .error("The Inspector does not show '\(track)'. Open it (press I in Logic) and try again.")
+        }
+        let slots = PluginWindow.slots(on: strip)
+        let wanted = params["slot"].flatMap(Int.init)
+        let matches = slots.filter {
+            $0.name.caseInsensitiveCompare(plugin) == .orderedSame && (wanted == nil || $0.position == wanted)
+        }
+        let listing = slots.map { "\($0.position): \($0.name)\(PluginWindow.isBypassed($0) == true ? " (off)" : "")" }.joined(separator: ", ")
+        guard let slot = matches.first else {
+            return .error("'\(track)' has no plug-in \(plugin) there. Its plug-ins: \(listing.isEmpty ? "none" : listing)")
+        }
+        guard matches.count == 1 else {
+            return .error("'\(track)' has more than one \(plugin). Say which with slot. Its plug-ins: \(listing)")
+        }
+
+        if let wanted = params["bypass"].map({ $0 == "true" }) {
+            guard await PluginWindow.setBypassed(wanted, slot) else { return .error("Logic did not turn \(slot.name) \(wanted ? "off" : "on")") }
+        }
+        let power = PluginWindow.isBypassed(slot).map { $0 ? "\nIt is OFF (bypassed), so it does nothing" : "\nIt is on" } ?? ""
+        if params["bypass"] != nil, params["side_chain"] == nil, settings.isEmpty {
+            return .success("\(slot.name) on '\(track)' (track \(index))\(power)")
+        }
+        var before = PluginWindow.windows(titled: track)
+        var open = before.filter { PluginWindow.shows(slot.name, in: $0) }
+        if !open.isEmpty, slots.filter({ $0.name == slot.name }).count > 1 {
+            // Two of the same plug-in cannot be told apart by their windows, so start with none open.
+            open.forEach(PluginWindow.close)
+            for _ in 0..<40 {
+                before = PluginWindow.windows(titled: track)
+                open = before.filter { PluginWindow.shows(slot.name, in: $0) }
+                if open.isEmpty { break }
+                try? await Task.sleep(for: .milliseconds(50))
+            }
+            guard open.isEmpty else { return .error("An open \(slot.name) window of '\(track)' did not close. Nothing was changed.") }
+        }
+        let windowsBefore = PluginWindow.windows(titled: nil)
+        var window = open.first
+        if window == nil {
+            guard let button = AXHelpers.findChild(of: slot.element, role: kAXButtonRole, description: "open") else {
+                return .error("\(slot.name) cannot be opened")
+            }
+            AXHelpers.performAction(button, kAXPressAction)
+            for _ in 0..<60 where window == nil {
+                try? await Task.sleep(nanoseconds: 50_000_000)
+                // A window whose Link button is on is reused, so it may be an old one showing the plug-in now.
+                window = PluginWindow.windows(titled: track).first { candidate in
+                    !before.contains { CFEqual($0, candidate) } || PluginWindow.shows(slot.name, in: candidate)
+                }
+            }
+        }
+        guard let window else { return .error("\(slot.name) did not open. Nothing was changed.") }
+        // Leave a window the user had open as it was.
+        let wasThere = windowsBefore.contains { CFEqual($0, window) }
+        defer { if !wasThere { PluginWindow.close(window) } }
+
+        var sideChain = ""
+        if let source = params["side_chain"] {
+            if let problem = PluginWindow.setSideChain(source, in: window) { return .error(problem) }
+        }
+        if let menu = PluginWindow.sideChainMenu(in: window) {
+            sideChain = "\nSide Chain source: \((AXHelpers.getValue(menu) as? String) ?? "unknown")"
+        }
+        if params["side_chain"] != nil, settings.isEmpty {
+            return .success("\(slot.name) on '\(track)' (track \(index))\(power)\(sideChain)")
+        }
+        var parameters = PluginWindow.parameters(in: window)
+        var switchedView = false
+        // Most plug-ins name few of their knobs in their own drawing (Compressor: one).
+        // Channel EQ names them all, and its bands read better there.
+        if parameters.count < 10, PluginWindow.controlsTable(in: window) == nil,
+           PluginWindow.show(.controls, in: window) {
+            switchedView = true
+            var rows = 0
+            for _ in 0..<40 {
+                try? await Task.sleep(nanoseconds: 50_000_000)
+                guard PluginWindow.controlsTable(in: window) != nil else { continue }
+                let listed = PluginWindow.parameters(in: window)
+                // The rows fill in one by one; go on once two looks agree.
+                let settled = !listed.isEmpty && listed.count == rows
+                rows = listed.count
+                if settled {
+                    parameters = listed
+                    break
+                }
+            }
+        }
+        // Runs before the window closes.
+        defer { if switchedView { _ = PluginWindow.show(.editor, in: window) } }
+        guard !parameters.isEmpty else {
+            return .error("\(slot.name) does not expose its controls to other apps. Nothing was changed.")
+        }
+        var targets: [(PluginWindow.Parameter, PluginWindow.Setting)] = []
+        for (name, value) in settings {
+            guard let match = parameters.first(where: { $0.name.caseInsensitiveCompare(name) == .orderedSame }) else {
+                return .error("\(slot.name) has no '\(name)'. Nothing was changed. It has: "
+                    + parameters.prefix(80).map(\.name).joined(separator: ", "))
+            }
+            targets.append((match, value))
+        }
+        // Switches first: a band's values only matter once it is on.
+        targets.sort { $0.0.kind == .toggle && $1.0.kind != .toggle }
+        var done: [String] = []
+        for (parameter, value) in targets {
+            let was = PluginWindow.readout(parameter)
+            if let problem = PluginWindow.apply(value, to: parameter) {
+                return .error("\(problem). Now \(PluginWindow.readout(parameter)), was \(was)."
+                    + (done.isEmpty ? "" : " Already changed: " + done.joined(separator: "; ")))
+            }
+            done.append("\(parameter.name): \(was) -> \(PluginWindow.readout(parameter))")
+        }
+        let heading = "\(slot.name) on '\(track)' (track \(index))"
+        if !done.isEmpty { return .success("\(heading), read back from Logic: " + done.joined(separator: "; ") + power + sideChain) }
+        let search = params["search"]
+        let wantedParameters = parameters.filter { search == nil || $0.name.localizedCaseInsensitiveContains(search!) }
+        guard !wantedParameters.isEmpty else {
+            return .error("\(heading) has \(parameters.count) parameters, none with '\(search ?? "")' in its name")
+        }
+        let limit = 80
+        let more = wantedParameters.count > limit
+            ? "\n\(wantedParameters.count - limit) more; narrow them down with search" : ""
+        return .success(heading + power + sideChain + "\n" + wantedParameters.prefix(limit).map {
+            "\($0.name): \(PluginWindow.readout($0))"
+        }.joined(separator: "\n") + more)
     }
 
     private func setMasterVolume(params: [String: String]) -> ChannelResult {

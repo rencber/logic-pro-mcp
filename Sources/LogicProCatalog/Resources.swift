@@ -13,19 +13,19 @@ public enum ResourceProvider {
         Resource(
             name: "Tracks",
             uri: "logic://tracks",
-            description: "All tracks: name, type, index, mute/solo/arm, color, stack membership",
+            description: "All tracks: name, type, volume (dB), pan, mute/solo/arm, color, stack membership. type is unknown until the track's channel strip has been visible (Mixer open, or track selected with the Inspector open)",
             mimeType: "application/json"
         ),
         Resource(
             name: "Mixer",
             uri: "logic://mixer",
-            description: "All channel strips: volume, pan, plugins, sends",
+            description: "All channel strips: volume, pan, output, plug-ins. While the Mixer is closed, tracks only, from the track headers",
             mimeType: "application/json"
         ),
         Resource(
             name: "Project Info",
             uri: "logic://project/info",
-            description: "Project name, sample rate, time signature, track count",
+            description: "Project name, tempo, time signature, track count",
             mimeType: "application/json"
         ),
         Resource(

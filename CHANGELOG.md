@@ -7,6 +7,31 @@
 - `logic_tracks` mute, solo and arm set the state you ask for. They used to toggle it, so "unmute track 3" could mute it. If the current state can't be read, they return an error instead of guessing. (#39)
 - `install.sh` piped through `curl | bash` always takes the checksummed release download. It used to fall back to the parent of the current folder and could build and `sudo install` whatever Swift package was there. (#40)
 
+- Cycle, metronome, play and record state, tempo and position are read from both of Logic 13's control bar containers. They were read from only one, so cycle always showed as off.
+- `logic://tracks` reports volume, pan and, from the channel strip, the track type. Volume and pan were always 0 and the type always `unknown`.
+- `logic://mixer` works while the Mixer is closed, using the track headers and the Inspector, and no longer serves strips from an earlier view.
+- Tempo, time signature, position, sample rate and bit depth are left out when Logic does not show them, instead of reporting defaults as if they had been read.
+- `logic_system` health shows a missing Automation permission, and OSC as unavailable when its port is taken.
+
+### Added
+
+- `logic_midi` write_notes, list_regions, read_notes and edit_notes write notes into the project as a region, read the notes of any region, and move, change or delete single notes. Everything written is read back and compared.
+- `logic_tracks` read_automation, write_automation and delete_automation. write_automation draws up to 60 points while Logic is stopped, then goes to each point and compares the value; `play: true` records a longer curve by playing the passage once. Points outside the passage stay as they are.
+- `logic_edit` warp moves the hits of an audio region onto the grid with Flex Time, or stretches it to whole bars. import_audio puts an audio file on a track, select_region, delete_region and export_region act on one region.
+- Live Loops: `logic_transport` launch_scene, launch_cell and stop_cells play the grid, and stop_cells gives the tracks back to the song. `logic_edit` list_cells, add_cell, delete_cell and scene_to_tracks show and change it.
+- `logic_mixer` get_levels listens to the meters and says which tracks really sound.
+- `logic_edit` set_loop_end sets where a region's loop stops.
+- `logic_mixer` get_parameters and set_parameter read and set any parameter of an instrument or effect, Audio Units included, through a virtual Mackie Control. set_insert, set_send and set_output change a track's plug-ins, sends and output.
+- `logic_mixer` get_plugin and set_plugin read and set the knobs and switches of Logic's own plug-ins without the mouse, and read the result back.
+- `logic_mixer` analyze_stems compares exported tracks per frequency band and lists the ones that clash.
+- `logic_system` request_permissions lets macOS ask for the Automation permission.
+
+### Changed
+
+- `logic_tracks` delete selects exactly the track you name, checks that this track and no other is gone, and leaves a track with regions alone unless you pass `with_regions: true`. It used to send Command-Delete to whatever was selected.
+- `logic_transport` goto_position reaches any position, such as "18.3.2.121", and checks where the playhead is afterwards.
+- MIDI ports open on the first command that needs them, so Logic no longer shows its "Number of MIDI ports changed" alert when the server starts.
+
 ### Removed
 
 - `logic_transport` set_cycle_range, which always returned an error. (#37)

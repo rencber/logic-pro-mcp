@@ -20,25 +20,25 @@ actor ChannelRouter {
         "transport.pause":            [.coreMIDI, .cgEvent, .appleScript],
         "transport.rewind":           [.coreMIDI, .cgEvent],
         "transport.fast_forward":     [.coreMIDI, .cgEvent],
-        "transport.toggle_cycle":     [.cgEvent, .accessibility],
-        "transport.toggle_metronome": [.cgEvent, .accessibility],
+        "transport.toggle_cycle":     [.mackie, .cgEvent, .accessibility],
+        "transport.toggle_metronome": [.mackie, .cgEvent, .accessibility],
         // Accessibility only: it reads the tempo back. OSC is fire-and-forget and
         // Logic ignores it unless set up as an OSC control surface, yet the send "succeeds".
         "transport.set_tempo":        [.accessibility],
         "transport.get_state":        [.accessibility],
-        "transport.goto_position":    [.coreMIDI, .cgEvent],
+        "transport.goto_position":    [.mackie],
 
         // Track state reading
         "track.get_tracks":           [.accessibility],
         "track.get_selected":         [.accessibility],
 
         // Track mutation — AX click, fallback to keyboard
-        "track.select":               [.accessibility, .cgEvent],
+        "track.select":               [.accessibility],
         "track.create_audio":         [.cgEvent, .accessibility],
         "track.create_instrument":    [.cgEvent, .accessibility],
         "track.create_drummer":       [.cgEvent, .accessibility],
         "track.create_external_midi": [.cgEvent, .accessibility],
-        "track.delete":               [.cgEvent, .accessibility],
+        "track.delete":               [.accessibility],
         "track.rename":               [.accessibility],
         "track.set_mute":             [.accessibility],
         "track.set_solo":             [.accessibility],
@@ -55,6 +55,8 @@ actor ChannelRouter {
         "mixer.get_state":            [.accessibility],
         "mixer.set_volume":           [.accessibility],
         "mixer.set_pan":              [.accessibility],
+        "mixer.get_plugin":           [.accessibility],
+        "mixer.set_plugin":           [.accessibility],
         "mixer.set_send":             [.accessibility],
         "mixer.set_output":           [.accessibility],
         "mixer.set_input":            [.accessibility],
@@ -128,8 +130,33 @@ actor ChannelRouter {
 
         // Regions
         "region.get_regions":         [.accessibility],
+        "region.write_notes":         [.accessibility],
+        "region.import_audio":        [.accessibility],
+        "cells.list":                [.accessibility],
+        "cells.launch":              [.accessibility],
+        "cells.stop":                [.accessibility],
+        "cells.delete":              [.accessibility],
+        "cells.place":              [.accessibility],
+        "cells.add":                 [.accessibility],
+        "region.warp":                [.accessibility],
+        "region.delete_one":          [.accessibility],
+        "region.export":              [.accessibility],
+        "region.select_one":          [.accessibility],
+        "region.cut":                 [.accessibility],
+        "region.paste":               [.accessibility],
+        "region.list":                [.accessibility],
+        "region.read_notes":          [.accessibility],
+        "region.edit_notes":          [.accessibility],
+        "automation.read_points":     [.accessibility],
+        "automation.draw":            [.mackie],
+        "automation.check":           [.mackie],
+        "automation.show":            [.accessibility],
+        "automation.delete_points":   [.accessibility],
+        "automation.write_points":    [.mackie],
+        "project.export_tracks":      [.accessibility],
         "region.select":              [.accessibility],
         "region.loop":                [.accessibility, .cgEvent],
+        "region.set_loop_end":        [.accessibility],
         "region.set_name":            [.accessibility],
         "region.move":                [.accessibility],
         "region.resize":              [.accessibility],
@@ -140,9 +167,18 @@ actor ChannelRouter {
         "plugin.bypass":              [.accessibility],
         "plugin.remove":              [.accessibility],
 
+        // Any plug-in's parameters, through the virtual Mackie Control
+        "surface.select":             [.mackie],
+        "surface.get_parameters":     [.mackie],
+        "surface.set_parameter":      [.mackie],
+        "surface.set_insert":         [.mackie],
+        "surface.levels":             [.mackie],
+        "surface.set_send":           [.mackie],
+        "surface.set_output":         [.mackie],
+
         // Automation
         "automation.get_mode":        [.accessibility],
-        "automation.set_mode":        [.accessibility, .cgEvent],
+        "automation.set_mode":        [.mackie],
         "automation.toggle_view":     [.cgEvent, .accessibility],
         "automation.get_parameter":   [.accessibility],
 
@@ -224,6 +260,32 @@ actor ChannelRouter {
 
         return .error("All channels exhausted for \(operation). Last error: \(lastError)")
     }
+
+    /// Moves the playhead to the start of a position's bar. Logic adds events at the playhead, and one
+    /// that stands between two ticks would leave them there too.
+    func goToBar(of position: String) async -> String? {
+        let bar = EventList.segments(position, fill: 1)?.first ?? 1
+        let moved = await route(operation: "transport.goto_position", params: ["position": "\(bar).1.1.1"])
+        guard case .success = moved else { return "Could not confirm that the playhead is at bar \(bar), so nothing was changed" }
+        return nil
+    }
+
+    /// Selects a track with the control surface, which works while Logic is in the background,
+    /// and confirms it with the track list. Falls back to `track.select`.
+    func selectTrack(_ index: Int) async -> ChannelResult {
+        let params = ["index": String(index)]
+        if await route(operation: "surface.select", params: params).isSuccess {
+            for _ in 0..<10 {
+                let selected = await route(operation: "track.get_selected")
+                if let track = try? JSONDecoder().decode(SelectedTrack.self, from: Data(selected.message.utf8)),
+                   track.id == index { return .success(selected.message) }
+                try? await Task.sleep(for: .milliseconds(50))
+            }
+        }
+        return await route(operation: "track.select", params: params)
+    }
+
+    private struct SelectedTrack: Decodable { let id: Int }
 
     /// Get health status for all registered channels.
     func healthReport() async -> [ChannelID: ChannelHealth] {

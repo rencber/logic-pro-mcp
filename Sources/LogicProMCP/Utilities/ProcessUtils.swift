@@ -1,5 +1,6 @@
 import Foundation
 import AppKit
+import os
 
 /// Utilities for finding and interacting with the Logic Pro process.
 enum ProcessUtils {
@@ -9,11 +10,15 @@ enum ProcessUtils {
             if let app = NSRunningApplication.runningApplications(
                 withBundleIdentifier: bundleID
             ).first {
+                lastApp.withLock { $0 = app }
                 return app
             }
         }
-        return nil
+        // The system's list can be empty for a moment while Logic is running.
+        return lastApp.withLock { $0 }.flatMap { $0.isTerminated || kill($0.processIdentifier, 0) != 0 ? nil : $0 }
     }
+
+    private static let lastApp = OSAllocatedUnfairLock<NSRunningApplication?>(uncheckedState: nil)
 
     /// Returns the PID of Logic Pro if running, nil otherwise.
     static func logicProPID() -> pid_t? {

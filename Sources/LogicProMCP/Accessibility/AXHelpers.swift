@@ -83,6 +83,13 @@ enum AXHelpers {
         return nil
     }
 
+    /// Children worth searching. The open Loop Browser is a table of tens of thousands of rows, and
+    /// walking it takes minutes; nothing this server looks for is inside a table that long.
+    private static func searchableChildren(_ element: AXUIElement) -> [AXUIElement] {
+        let children = getChildren(element)
+        return children.count > 500 ? [] : children
+    }
+
     /// Recursive version of findChild. Searches the entire subtree via DFS.
     /// Use sparingly — deep trees can be slow.
     static func findDescendant(
@@ -94,7 +101,7 @@ enum AXHelpers {
         maxDepth: Int = 10
     ) -> AXUIElement? {
         guard maxDepth > 0 else { return nil }
-        let children = getChildren(element)
+        let children = searchableChildren(element)
         for child in children {
             let roleMatch = role == nil || getRole(child) == role
             let titleMatch = title == nil || getTitle(child) == title
@@ -131,7 +138,7 @@ enum AXHelpers {
         into results: inout [AXUIElement]
     ) {
         guard maxDepth > 0 else { return }
-        let children = getChildren(element)
+        let children = searchableChildren(element)
         for child in children {
             if role == nil || getRole(child) == role {
                 results.append(child)

@@ -43,6 +43,18 @@ struct SystemDispatcher {
             let status = PermissionChecker.check()
             return CallTool.Result(content: [.text(status.summary)], isError: false)
 
+        case "request_permissions":
+            let before = PermissionChecker.check()
+            guard before.automation == .notYetRequested else {
+                return CallTool.Result(content: [.text(before.summary)], isError: false)
+            }
+            // macOS holds the call until the person answers, so do not wait for it.
+            Thread.detachNewThread { PermissionChecker.requestAutomation() }
+            return CallTool.Result(
+                content: [.text("macOS is asking on the Mac's screen to allow control of Logic Pro. Answer it there, then run permissions.")],
+                isError: false
+            )
+
         case "refresh_cache":
             await cache.recordToolAccess()
             return CallTool.Result(
@@ -57,7 +69,7 @@ struct SystemDispatcher {
 
         default:
             return CallTool.Result(
-                content: [.text("Unknown system command: \(command). Available: health, permissions, refresh_cache, help")],
+                content: [.text("Unknown system command: \(command). Available: health, permissions, request_permissions, refresh_cache, help")],
                 isError: true
             )
         }
@@ -80,7 +92,10 @@ struct SystemDispatcher {
                   toggle_metronome  -> {} — Toggle metronome
                   toggle_count_in   -> {} — Toggle count-in
                   set_tempo         -> { tempo: Float } — Set BPM (20-999)
-                  goto_position     -> { bar: Int } or { time: "HH:MM:SS:FF" }
+                  goto_position     -> { bar: Int } or { position: "bar.beat.division.tick" }
+                  launch_scene      -> { scene: Int } — Play a Live Loops scene
+                  launch_cell       -> { scene: Int, track: Int }
+                  stop_cells        -> {} — End all cells, back to the song
 
                 Read state via resource: logic://transport/state
                 """
@@ -169,6 +184,16 @@ struct SystemDispatcher {
                   quantize          -> { value: String } ("1/4", "1/8", "1/16")
                   bounce_in_place   -> {} — Bounce selection to audio
                   duplicate         -> {} — Duplicate selection
+                  set_loop_end      -> { name, end_bar, end_beat, start_bar }
+                  import_audio      -> { path, track, bar } — Onto an audio track
+                  select_region     -> { region, track, region_start } — Whichever single out one region
+                  delete_region     -> the same, with_automation: Bool
+                  export_region     -> the same, folder: an existing empty folder
+                  warp              -> the same, quantize, mode, fit_to_bar, follow_tempo
+                  list_cells        -> {} — What the Live Loops grid holds
+                  add_cell          -> { region, track, region_start } — Copy a region into the grid
+                  delete_cell       -> { scene, track }
+                  scene_to_tracks   -> { scene, bar } — Copy a scene into the song
                 """
 
         case "navigate":
@@ -199,6 +224,7 @@ struct SystemDispatcher {
                 logic_system commands:
                   health            -> {} — Channel status + cache info
                   permissions       -> {} — macOS permission status
+                  request_permissions -> {} — Let macOS ask for the Automation permission
                   refresh_cache     -> {} — Force AX re-poll
                   help              -> { category: String } — Param docs per category
 

@@ -4,22 +4,31 @@ import Foundation
 actor CoreMIDIChannel: Channel {
     let id: ChannelID = .coreMIDI
     private let engine: MIDIEngine
+    private var isStarted = false
 
     init(engine: MIDIEngine) {
         self.engine = engine
     }
 
     func start() async throws {
-        try await engine.start()
-        Log.info("CoreMIDIChannel started", subsystem: "midi")
+        // The ports open on first use. Every change of ports makes Logic set its MIDI up again, which
+        // is needless for a server nobody sends notes through and has crashed Logic's Mackie driver.
+        isStarted = true
     }
 
     func stop() async {
+        isStarted = false
         await engine.stop()
         Log.info("CoreMIDIChannel stopped", subsystem: "midi")
     }
 
     func execute(operation: String, params: [String: String]) async -> ChannelResult {
+        if await !engine.isActive {
+            guard isStarted else { return .error("The MIDI ports are closed") }
+            do { try await engine.start() } catch { return .error("Could not open the MIDI ports: \(error)") }
+            // Logic needs a moment to connect, or it misses the first message.
+            try? await Task.sleep(for: .milliseconds(500))
+        }
         switch operation {
         // MARK: - Transport (MMC)
 
@@ -250,7 +259,7 @@ actor CoreMIDIChannel: Channel {
         if active {
             return .healthy(detail: "CoreMIDI client active, virtual ports created")
         } else {
-            return .unavailable("CoreMIDI client not initialized")
+            return .healthy(detail: "Opens its ports on first use")
         }
     }
 

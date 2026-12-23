@@ -17,6 +17,7 @@ actor LogicProServer {
     private let appleScriptChannel: AppleScriptChannel
     private let coreMIDIChannel: CoreMIDIChannel
     private let oscChannel: OSCChannel
+    private let mackieChannel = MackieChannel()
 
     init() {
         self.server = Server(
@@ -87,14 +88,30 @@ actor LogicProServer {
                 }
 
             case "logic_mixer":
-                return await MixerDispatcher.handle(
-                    command: command, params: cmdParams, router: router, cache: cache
-                )
+                guard ["get_parameters", "set_parameter", "set_insert", "set_send", "set_output", "get_levels"].contains(command) else {
+                    return await MixerDispatcher.handle(
+                        command: command, params: cmdParams, router: router, cache: cache
+                    )
+                }
+                // These act on the selected track, so nothing may change the selection meanwhile.
+                return await trackGate.run(cancelled: cancelled) {
+                    await MixerDispatcher.handle(
+                        command: command, params: cmdParams, router: router, cache: cache
+                    )
+                }
 
             case "logic_midi":
-                return await MIDIDispatcher.handle(
-                    command: command, params: cmdParams, router: router, cache: cache
-                )
+                guard ["write_notes", "list_regions", "read_notes", "edit_notes"].contains(command) else {
+                    return await MIDIDispatcher.handle(
+                        command: command, params: cmdParams, router: router, cache: cache
+                    )
+                }
+                // These add a track or change what is selected, so they must not overlap other track work.
+                return await trackGate.run(cancelled: cancelled) {
+                    await MIDIDispatcher.handle(
+                        command: command, params: cmdParams, router: router, cache: cache
+                    )
+                }
 
             case "logic_edit":
                 return await EditDispatcher.handle(
@@ -158,6 +175,7 @@ actor LogicProServer {
         // Register channels with router
         await router.register(coreMIDIChannel)
         await router.register(oscChannel)
+        await router.register(mackieChannel)
         await router.register(axChannel)
         await router.register(cgEventChannel)
         await router.register(appleScriptChannel)

@@ -7,10 +7,14 @@ struct TransportState: Sendable, Codable {
     var isPaused: Bool = false
     var isCycleEnabled: Bool = false
     var isMetronomeEnabled: Bool = false
-    var tempo: Double = 120.0
-    var position: String = "1.1.1.1"  // Bar.Beat.Division.Tick
-    var timePosition: String = "00:00:00.000"
-    var sampleRate: Int = 44100
+    // The values below are nil when Logic's control bar does not show them, so a
+    // default is never reported as if it had been read.
+    var tempo: Double?
+    /// Bar.Beat, plus .Division.Tick when the LCD shows them.
+    var position: String?
+    var timePosition: String?
+    var timeSignature: String?
+    var sampleRate: Int?
     var lastUpdated: Date = .distantPast
 }
 
@@ -33,10 +37,14 @@ struct TrackState: Sendable, Codable, Identifiable {
     var type: TrackType
     var isMuted: Bool = false
     var isSoloed: Bool = false
+    /// The Record Enable button. Logic also arms the selected instrument track by
+    /// itself (red R in the header) but reports that button as off to Accessibility.
     var isArmed: Bool = false
     var isSelected: Bool = false
-    var volume: Double = 0.0   // dB, 0 = unity
-    var pan: Double = 0.0      // -1.0 (L) to 1.0 (R)
+    /// dB, 0 = unity, -144 = silent. Nil when the track header shows no fader.
+    var volume: Double?
+    /// -1.0 (L) to 1.0 (R). Nil when the track header shows no pan knob.
+    var pan: Double?
     /// Palette position (1-96) this server last assigned. Logic does
     /// not expose track color to Accessibility, so nil means "not set by us".
     var color: Int?
@@ -55,16 +63,24 @@ struct ChannelStripState: Sendable, Codable {
     /// position in the mixer, not an index into the track list.
     var name: String?
     /// 0.0-1.0 across the fader's travel, the unit logic_mixer set_volume takes.
-    var volume: Double = 0.0
+    /// Nil when the strip shows no fader.
+    var volume: Double?
     /// Logic's own readout of the fader, e.g. "-3.0 dB" or "-inf dB".
     var volumeDb: String?
     /// -1.0 (hard left) to 1.0 (hard right), the unit logic_mixer set_pan takes.
-    var pan: Double = 0.0
-    var sends: [SendState] = []
+    /// Nil when the strip has no pan control (Master).
+    var pan: Double?
+    /// Where the values were read: "mixer", or while the Mixer is closed
+    /// "inspector" (selected track) and "track_header" (other tracks, level and pan
+    /// only). Aux and output strips are listed only while the Mixer is open.
+    var source: String = "mixer"
+    /// Nil: this server does not read sends.
+    var sends: [SendState]?
     var input: String?
     var output: String?
-    var eqEnabled: Bool = false
-    var plugins: [PluginSlotState] = []
+    var eqEnabled: Bool?
+    /// Inserted instrument and audio plug-ins, top to bottom. Nil when not readable.
+    var plugins: [PluginSlotState]?
 }
 
 /// A send on a channel strip.
@@ -113,10 +129,11 @@ enum AutomationMode: String, Sendable, Codable {
 /// Project-level info.
 struct ProjectInfo: Sendable, Codable {
     var name: String = ""
-    var sampleRate: Int = 44100
-    var bitDepth: Int = 24
-    var tempo: Double = 120.0
-    var timeSignature: String = "4/4"
+    // Nil when not readable; Logic shows sample rate and bit depth only in its settings.
+    var sampleRate: Int?
+    var bitDepth: Int?
+    var tempo: Double?
+    var timeSignature: String?
     var trackCount: Int = 0
     var filePath: String?
     var lastUpdated: Date = .distantPast

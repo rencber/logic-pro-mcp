@@ -87,15 +87,34 @@ struct TransportDispatcher {
                     isError: true
                 )
             }
+            if time.contains(":") {
+                return CallTool.Result(content: [.text("Give a position in bars, like \"17\" or \"17.3.1.1\". For SMPTE time use logic_midi's mmc_locate.")], isError: true)
+            }
             let result = await router.route(
                 operation: "transport.goto_position",
                 params: ["position": time]
             )
             return CallTool.Result(content: [.text(result.message)], isError: !result.isSuccess)
 
+        case "launch_scene", "launch_cell", "stop_cells":
+            var routed: [String: String] = [:]
+            for key in ["scene", "track"] where command == "launch_cell" || (command == "launch_scene" && key == "scene") {
+                switch InputValidation.int(params, keys: [key], range: (key == "scene" ? 1 : 0)...9999, label: key) {
+                case .success(let value): routed[key] = String(value)
+                case .failure(let message): return CallTool.Result(content: [.text(message)], isError: true)
+                }
+            }
+            let result = await router.route(operation: command == "stop_cells" ? "cells.stop" : "cells.launch", params: routed)
+            if command == "launch_cell", result.isSuccess {
+                // While Logic is stopped, a cell only waits for playback. A scene starts it by itself.
+                let play = await router.route(operation: "transport.play")
+                return CallTool.Result(content: [.text(result.message + ". " + play.message)], isError: !play.isSuccess)
+            }
+            return CallTool.Result(content: [.text(result.message)], isError: !result.isSuccess)
+
         default:
             return CallTool.Result(
-                content: [.text("Unknown transport command: \(command). Available: play, stop, record, pause, rewind, fast_forward, toggle_cycle, toggle_metronome, set_tempo, goto_position, toggle_count_in")],
+                content: [.text("Unknown transport command: \(command). Available: play, stop, record, pause, rewind, fast_forward, toggle_cycle, toggle_metronome, set_tempo, goto_position, toggle_count_in, launch_scene, launch_cell, stop_cells")],
                 isError: true
             )
         }
